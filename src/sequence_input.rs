@@ -20,8 +20,10 @@ pub fn parse_nucleotide_sequence(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Describes the repeat whose strict run covers the most bases in a sequence, searching the whole sequence with the
-/// same rules as the search for repeat units in VCF alleles (at least 3 copies covering at least 9 bases, a primitive
-/// unit no longer than a third of the sequence; ties go to the shorter unit, then to the leftmost run).
+/// same copy, span, primitivity and tie-breaking rules as the search for repeat units in VCF alleles (at least 3 copies
+/// covering at least 9 bases, a primitive unit; ties go to the shorter unit, then to the leftmost run). Unlike VCF mode,
+/// there are no catalog motif lengths to restrict the search, so every unit length up to a third of the sequence is
+/// searched.
 ///
 /// Args:
 ///     sequence: the uppercase sequence
