@@ -137,7 +137,7 @@ Although the source code of [TRGT-LPS](https://github.com/PacificBiosciences/trg
 
 The code in 
 [`calculateLPS.py`](https://github.com/ZuchnerLab/AoU_TRs_PLVI_Manuscript/blob/main/scripts/calculateLPS.py)
-(`_find_top_lps_for_allele`) which was published as part of [[Danzi et al. 2025](https://www.biorxiv.org/content/10.1101/2025.01.06.631535v3)]:
+(`_find_top_lps_for_allele`) which was published as part of [[Danzi et al. 2025](https://www.biorxiv.org/content/10.1101/2025.01.06.631535v3)] and used to process the TRGT calls in the AoU phase1 and phase2 long-read datasets:
 
 - **Reports only one motif per allele**: in most cases, it reports the LPS of the motif with the longest stretch of repeats in an allele, not necessarily of the catalog motif. In contrast, `strict-lps` reports the LPS for every catalog motif as well as any novel motifs.
 - **Reports length in bases**: outputs the length in bases, while `strict-lps` outputs the number of repeats.
