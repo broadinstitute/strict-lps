@@ -7,9 +7,9 @@ Latest docker images:
 
 ```
 strict-lps only:
-   weisburd/strict-lps@sha256:40ed101e1a1cf54b767b6273214cc2b478e1c7988490ccf4db52adf7fc2871c3
+   weisburd/strict-lps@sha256:f7611ccffbed4e35ce7fb02bf27032e764bdb73ecd6472c6630d122db0997666
 strict-lps + TRGT + str-analysis scripts:
-   weisburd/str-analysis-with-trgt@sha256:b0084c97e439a80268b6418b3b79fbcb52a6add6ef92f5d25f2350f0cda8e5c5
+   weisburd/str-analysis-with-trgt@sha256:209acb9b54de88604161432f4c181892f2af5b4875fc24eb9937012f2c075d56
 ```
 
 `strict-lps` reads a [TRGT](https://github.com/PacificBiosciences/trgt) VCF and outputs the **strict longest pure segment (LPS)** for each motif within each allele in each
