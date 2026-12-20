@@ -26,15 +26,10 @@ const WRITE_BUFFER_SIZE_IN_BYTES: usize = 1 << 20;
 /// Flush threshold for single-threaded streaming output buffer.
 const SINGLE_THREAD_OUTPUT_FLUSH_BYTES: usize = 64 * 1024;
 
-/// Finds the longest uninterrupted run of each repeat motif in each allele of a TRGT VCF, and reports how many copies it
-/// has: the strict longest pure segment (LPS).
-///
-/// The output has one row per motif in INFO/MOTIFS, then one row per other repeat unit found in the alleles whose
-/// length is close to, or a multiple of, a catalog motif's length. Each sample's column lists the counts for its alleles
-/// in GT order, e.g. 13,16.
-///
-/// You can also pass a DNA sequence instead of a VCF to get the repeat that covers the most bases in it. For example,
-/// strict-lps TTCAGCAGCAGCAGCAGTT prints CAG x 5.
+/// Computes the longest uninterrupted run of each repeat motif in the allele sequences of a TRGT VCF (either
+/// single-sample or multi-sample). It outputs a table with one row per (locus, motif) pair and one column per sample,
+/// indicating how many repeats of the given motif that sample has on each haplotype. Alternatively, you can provide a
+/// literal DNA sequence on the command line instead of the VCF path to see how the tool parses it.
 #[derive(Parser)]
 #[command(name = "strict-lps", version)]
 struct CommandLineArguments {
