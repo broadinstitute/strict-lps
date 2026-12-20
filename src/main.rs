@@ -80,11 +80,25 @@ fn finish_output(output_writer: BufWriter<OutputDestination>) -> Result<(), Stri
 }
 
 /// Reads the next line's raw bytes (without its trailing `\n` or `\r\n`) by appending into `buffer`.
-/// Returns `Ok(None)` at EOF, or `Ok(Some((start, end)))` giving the line's byte range inside `buffer`.
+/// Returns `Ok(None)` at EOF, `Ok(Some((start, end)))` giving the line's byte range inside `buffer`, or an error message
+/// naming the line if it can't be read.
+///
+/// Args:
+///     vcf_reader: the VCF's text
+///     buffer: the line is appended here
+///     line_number: the 1-based number of the line being read, for the error message
+///     vcf_path_or_url: the VCF's path or URL, for the error message
 #[inline]
-fn read_raw_line_into(vcf_reader: &mut dyn BufRead, buffer: &mut Vec<u8>) -> io::Result<Option<(usize, usize)>> {
+fn read_raw_line_into(
+    vcf_reader: &mut dyn BufRead,
+    buffer: &mut Vec<u8>,
+    line_number: usize,
+    vcf_path_or_url: &str,
+) -> Result<Option<(usize, usize)>, String> {
     let start = buffer.len();
-    let bytes_read = vcf_reader.read_until(b'\n', buffer)?;
+    let bytes_read = vcf_reader
+        .read_until(b'\n', buffer)
+        .map_err(|error| format!("could not read line {} of {}: {}", line_number, vcf_path_or_url, error))?;
     if bytes_read == 0 {
         return Ok(None);
     }
@@ -127,6 +141,31 @@ fn is_record_line_after_header(line_bytes: &[u8], line_number: usize, vcf_path_o
         return Err(format!("line {}: a second #CHROM header line", line_number));
     }
     Ok(true)
+}
+
+/// Appends the output rows of one record line to `output`, or returns an error message naming the line.
+///
+/// Args:
+///     line_bytes: the record line, without its line ending
+///     line_number: the 1-based line number, for error messages
+///     vcf_path_or_url: the VCF's path or URL, for error messages
+///     number_of_samples: the number of samples in the `#CHROM` header line
+///     only_known_motifs: write only the catalog motif rows
+///     scratch: reusable buffers
+///     output: the rows are appended here
+#[inline]
+fn append_rows_of_record_line(
+    line_bytes: &[u8],
+    line_number: usize,
+    vcf_path_or_url: &str,
+    number_of_samples: usize,
+    only_known_motifs: bool,
+    scratch: &mut RecordProcessingScratch,
+    output: &mut Vec<u8>,
+) -> Result<(), String> {
+    let line = decode_line_as_utf8(line_bytes, line_number, vcf_path_or_url)?;
+    parse_and_compute_output_rows_into(line, number_of_samples, only_known_motifs, scratch, output)
+        .map_err(|error_message| format!("line {}: {}", line_number, error_message))
 }
 
 /// A batch of raw VCF record lines stored contiguously in one byte buffer, avoiding per-line `String` allocations and
@@ -258,8 +297,7 @@ fn read_and_write_header(
     let mut line_number = 0usize;
     loop {
         line_buffer.clear();
-        let Some((start, end)) = read_raw_line_into(vcf_reader, &mut line_buffer)
-            .map_err(|error| format!("could not read line {} of {}: {}", line_number + 1, vcf_path_or_url, error))?
+        let Some((start, end)) = read_raw_line_into(vcf_reader, &mut line_buffer, line_number + 1, vcf_path_or_url)?
         else {
             return Err(format!("{} has no #CHROM header line", vcf_path_or_url));
         };
@@ -292,8 +330,8 @@ fn write_output_table_single_threaded(
 
     loop {
         line_buffer.clear();
-        let Some((start, end)) = read_raw_line_into(&mut *vcf_reader, &mut line_buffer)
-            .map_err(|error| format!("could not read line {} of {}: {}", line_number + 1, vcf_path_or_url, error))?
+        let Some((start, end)) =
+            read_raw_line_into(&mut *vcf_reader, &mut line_buffer, line_number + 1, vcf_path_or_url)?
         else {
             break;
         };
@@ -302,15 +340,15 @@ fn write_output_table_single_threaded(
         if !is_record_line_after_header(line_bytes, line_number, vcf_path_or_url)? {
             continue;
         }
-        let line = decode_line_as_utf8(line_bytes, line_number, vcf_path_or_url)?;
-        parse_and_compute_output_rows_into(
-            line,
+        append_rows_of_record_line(
+            line_bytes,
+            line_number,
+            vcf_path_or_url,
             number_of_samples,
             only_known_motifs,
             &mut scratch,
             &mut output_buffer,
-        )
-        .map_err(|error_message| format!("line {}: {}", line_number, error_message))?;
+        )?;
         if output_buffer.len() >= SINGLE_THREAD_OUTPUT_FLUSH_BYTES {
             write_output(&mut output_writer, &output_buffer)?;
             output_buffer.clear();
@@ -345,15 +383,15 @@ fn compute_output_chunks_for_batch(
             .map_init(RecordProcessingScratch::default, |scratch, chunk| {
                 let mut output = Vec::new();
                 for &(line_number, start, end) in chunk {
-                    let line = decode_line_as_utf8(&batch.bytes[start..end], line_number, vcf_path_or_url)?;
-                    parse_and_compute_output_rows_into(
-                        line,
+                    append_rows_of_record_line(
+                        &batch.bytes[start..end],
+                        line_number,
+                        vcf_path_or_url,
                         number_of_samples,
                         only_known_motifs,
                         scratch,
                         &mut output,
-                    )
-                    .map_err(|error_message| format!("line {}: {}", line_number, error_message))?;
+                    )?;
                 }
                 Ok(output)
             })
@@ -393,18 +431,14 @@ fn write_output_table_pipelined(
         let mut line_number = header_line_number;
         let mut batch = RawRecordBatch::new();
         loop {
-            let line_span = match read_raw_line_into(&mut *vcf_reader, &mut batch.bytes) {
-                Ok(span) => span,
-                Err(error) => {
-                    let _ = raw_batch_tx.send(Err(format!(
-                        "could not read line {} of {}: {}",
-                        line_number + 1,
-                        vcf_path_owned,
-                        error
-                    )));
-                    return;
-                }
-            };
+            let line_span =
+                match read_raw_line_into(&mut *vcf_reader, &mut batch.bytes, line_number + 1, &vcf_path_owned) {
+                    Ok(span) => span,
+                    Err(error_message) => {
+                        let _ = raw_batch_tx.send(Err(error_message));
+                        return;
+                    }
+                };
             let Some((start, end)) = line_span else {
                 if !batch.lines.is_empty() {
                     let _ = raw_batch_tx.send(Ok(batch));
@@ -481,11 +515,47 @@ fn write_output_table_pipelined(
     drop(recycle_tx);
     drop(output_batch_tx);
 
-    let _ = reader_handle.join();
+    let reader_result = reader_handle.join();
     let writer_result = writer_handle.join().unwrap_or_else(|_| Err("writer thread panicked".into()));
 
     if let Some(error_message) = pipeline_error {
         return Err(error_message);
     }
+    // A reader thread that panicked closed its channel as if the VCF had ended, so the table is incomplete
+    reader_result.map_err(|_| "reader thread panicked".to_string())?;
     writer_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// Gives its text, then panics instead of reporting the end, like a decompressor with a bug.
+    struct ReaderThatPanicsAtTheEnd(&'static [u8]);
+
+    impl Read for ReaderThatPanicsAtTheEnd {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                panic!("the reader failed");
+            }
+            self.0.read(buffer)
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_thread_reading_the_vcf_is_an_error_with_several_threads() {
+        let vcf_text = b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+                         chr1\t100\t.\tACAGCAG\t.\t.\t.\tTRID=x;MOTIFS=CAG\tGT\t0/0\n";
+        let output_path = std::env::temp_dir().join(format!("strict_lps_reader_panic_test_{}.tsv", std::process::id()));
+        let result = write_output_table_pipelined(
+            Box::new(io::BufReader::new(ReaderThatPanicsAtTheEnd(vcf_text))),
+            "test.vcf",
+            Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
+            false,
+            BufWriter::new(OutputDestination::open(Some(&output_path)).unwrap()),
+        );
+        std::fs::remove_file(&output_path).unwrap();
+        assert_eq!(result, Err("reader thread panicked".to_string()));
+    }
 }

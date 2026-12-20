@@ -8,6 +8,7 @@
 
 use std::io::{self, Read};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::stream::{BoxStream, StreamExt};
@@ -20,6 +21,9 @@ use object_store::{ClientOptions, ObjectStore, ObjectStoreExt};
 /// At typical 16-64 KB chunk sizes this holds roughly 8-32 MB in flight so network I/O and TLS decryption
 /// overlap completely with decompression, LPS computation, and output writing.
 const PREFETCH_CHUNK_CHANNEL_CAPACITY: usize = 512;
+
+/// The longest the download may wait for the next chunk of an object before it is reported as stalled.
+const MAXIMUM_WAIT_FOR_CLOUD_STORAGE_DATA: Duration = Duration::from_secs(60);
 
 /// Returns whether the text is a gs:// or s3:// URL.
 ///
@@ -53,7 +57,7 @@ pub fn split_cloud_storage_url(url: &str) -> Result<(&str, &str, &str), String> 
 /// `Read` interface. A background thread continuously drives the Tokio runtime and prefetches chunks into a bounded
 /// channel so network download and TLS decryption run concurrently with decompression and processing.
 pub struct CloudStorageObjectReader {
-    chunk_receiver: Receiver<object_store::Result<Bytes>>,
+    chunk_receiver: Receiver<io::Result<Bytes>>,
     current_chunk: Bytes,
     pending_error: Option<io::Error>,
     reached_end_of_stream: bool,
@@ -65,23 +69,38 @@ impl CloudStorageObjectReader {
     /// Args:
     ///     runtime: the runtime that drives the stream
     ///     chunk_stream: the object's bytes, in order
+    ///     maximum_wait_for_data: how long to wait for the next chunk before reading fails with a TimedOut error.
+    ///         Only the wait for the stream counts, not the time the background thread spends waiting for room in the
+    ///         prefetch channel while the reader is busy.
     pub fn new(
         runtime: tokio::runtime::Runtime,
         mut chunk_stream: BoxStream<'static, object_store::Result<Bytes>>,
+        maximum_wait_for_data: Duration,
     ) -> Self {
         let (chunk_sender, chunk_receiver) = mpsc::sync_channel(PREFETCH_CHUNK_CHANNEL_CAPACITY);
         std::thread::spawn(move || {
             runtime.block_on(async move {
-                while let Some(chunk_result) = chunk_stream.next().await {
-                    match chunk_result {
-                        Ok(chunk) if chunk.is_empty() => continue,
-                        Ok(chunk) => {
+                loop {
+                    match tokio::time::timeout(maximum_wait_for_data, chunk_stream.next()).await {
+                        Ok(None) => break,
+                        Ok(Some(Ok(chunk))) if chunk.is_empty() => continue,
+                        Ok(Some(Ok(chunk))) => {
                             if chunk_sender.send(Ok(chunk)).is_err() {
                                 break;
                             }
                         }
-                        Err(error) => {
-                            let _ = chunk_sender.send(Err(error));
+                        Ok(Some(Err(error))) => {
+                            let _ = chunk_sender.send(Err(io::Error::other(error)));
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = chunk_sender.send(Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!(
+                                    "no data arrived for {:?}, so the download looks stalled",
+                                    maximum_wait_for_data
+                                ),
+                            )));
                             break;
                         }
                     }
@@ -113,7 +132,7 @@ impl Read for CloudStorageObjectReader {
                 Ok(Ok(chunk)) => self.current_chunk = chunk,
                 Ok(Err(error)) => {
                     self.reached_end_of_stream = true;
-                    return Err(io::Error::other(error));
+                    return Err(error);
                 }
                 Err(_) => {
                     self.reached_end_of_stream = true;
@@ -138,7 +157,7 @@ impl Read for CloudStorageObjectReader {
                 Ok(Ok(chunk)) => self.current_chunk = chunk,
                 Ok(Err(error)) => {
                     self.reached_end_of_stream = true;
-                    self.pending_error = Some(io::Error::other(error));
+                    self.pending_error = Some(error);
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -185,8 +204,10 @@ pub fn open_cloud_storage_object_for_reading(url: &str) -> Result<CloudStorageOb
         .map_err(|error| format!("could not start the runtime for reading {}: {}", url, error))?;
     // object_store's default 30-second request timeout lasts until the whole response has been read, and the object is
     // read in one request for as long as processing it takes, so that timeout is turned off (the 5-second timeout for
-    // connecting stays). The AWS_* or GOOGLE_* variables are applied after it, as object_store's from_env would apply
-    // them, so that client settings such as AWS_ALLOW_HTTP still take effect.
+    // connecting stays). CloudStorageObjectReader limits the wait for each chunk instead. object_store's read timeout
+    // isn't used for that, because its clock keeps running while strict-lps is busy and not reading. The AWS_* or
+    // GOOGLE_* variables are applied after it, as object_store's from_env would apply them, so that client settings
+    // such as AWS_ALLOW_HTTP still take effect.
     let client_options = ClientOptions::new().with_timeout_disabled();
     let object_store: Box<dyn ObjectStore> = match scheme {
         "gs" => {
@@ -238,7 +259,7 @@ pub fn open_cloud_storage_object_for_reading(url: &str) -> Result<CloudStorageOb
     let get_result = runtime
         .block_on(object_store.get(&object_path))
         .map_err(|error| format!("could not read {}: {}\n({})", url, error, where_credentials_come_from))?;
-    Ok(CloudStorageObjectReader::new(runtime, get_result.into_stream()))
+    Ok(CloudStorageObjectReader::new(runtime, get_result.into_stream(), MAXIMUM_WAIT_FOR_CLOUD_STORAGE_DATA))
 }
 
 #[cfg(test)]
@@ -277,7 +298,11 @@ mod tests {
         for read_size in [1, 7, 4096, 1_000_000] {
             let get_result = runtime.block_on(in_memory_store.get(&object_path)).unwrap();
             let runtime_for_reader = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let mut reader = CloudStorageObjectReader::new(runtime_for_reader, get_result.into_stream());
+            let mut reader = CloudStorageObjectReader::new(
+                runtime_for_reader,
+                get_result.into_stream(),
+                MAXIMUM_WAIT_FOR_CLOUD_STORAGE_DATA,
+            );
             let mut bytes_read = Vec::new();
             let mut buffer = vec![0u8; read_size];
             loop {
@@ -296,7 +321,11 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let chunks: Vec<object_store::Result<Bytes>> =
             vec![Ok(Bytes::new()), Ok(Bytes::from_static(b"AC")), Ok(Bytes::new()), Ok(Bytes::from_static(b"GT"))];
-        let mut reader = CloudStorageObjectReader::new(runtime, futures::stream::iter(chunks).boxed());
+        let mut reader = CloudStorageObjectReader::new(
+            runtime,
+            futures::stream::iter(chunks).boxed(),
+            MAXIMUM_WAIT_FOR_CLOUD_STORAGE_DATA,
+        );
         let mut text = String::new();
         reader.read_to_string(&mut text).unwrap();
         assert_eq!(text, "ACGT");
@@ -306,9 +335,26 @@ mod tests {
             Ok(Bytes::from_static(b"AC")),
             Err(object_store::Error::Generic { store: "test", source: "connection reset".into() }),
         ];
-        let mut reader = CloudStorageObjectReader::new(runtime, futures::stream::iter(chunks).boxed());
+        let mut reader = CloudStorageObjectReader::new(
+            runtime,
+            futures::stream::iter(chunks).boxed(),
+            MAXIMUM_WAIT_FOR_CLOUD_STORAGE_DATA,
+        );
         let mut text = String::new();
         let error = reader.read_to_string(&mut text).unwrap_err();
         assert!(error.to_string().contains("connection reset"), "{}", error);
+    }
+
+    #[test]
+    fn a_download_that_stops_sending_data_is_reported_as_stalled_after_the_bytes_before_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chunks = futures::stream::iter(vec![Ok(Bytes::from_static(b"AC"))])
+            .chain(futures::stream::pending::<object_store::Result<Bytes>>());
+        let mut reader = CloudStorageObjectReader::new(runtime, chunks.boxed(), Duration::from_millis(50));
+        let mut bytes_read = Vec::new();
+        let error = reader.read_to_end(&mut bytes_read).unwrap_err();
+        assert_eq!(bytes_read, b"AC");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("no data arrived for 50ms"), "{}", error);
     }
 }

@@ -575,29 +575,15 @@ fn check_column_count_error(line: &str, number_of_samples: usize) -> Option<Stri
     }
 }
 
-/// Extracts the next tab-delimited slice from `bytes`, advancing `bytes` past the tab (or emptying it at the end).
-#[inline]
-fn next_tab_field<'a>(bytes: &mut &'a [u8], done: &mut bool) -> Option<&'a [u8]> {
-    if *done {
-        return None;
-    }
-    match memchr::memchr(b'\t', bytes) {
-        Some(tab_position) => {
-            let field = &bytes[..tab_position];
-            *bytes = &bytes[tab_position + 1..];
-            Some(field)
-        }
-        None => {
-            *done = true;
-            let field = *bytes;
-            *bytes = &[];
-            Some(field)
-        }
-    }
+/// Returns the column-count mismatch error if the line has the wrong number of columns, and `message` otherwise.
+#[cold]
+fn prefer_column_count_error(line: &str, number_of_samples: usize, message: String) -> String {
+    check_column_count_error(line, number_of_samples).unwrap_or(message)
 }
 
 /// Extracts the `genotype_field_index`-th `:`-separated subfield of a sample column, or `.` (a haploid no-call) if the
-/// column has fewer subfields.
+/// column has fewer subfields. It searches with the memchr crate, since `str::split(':')` on every sample column makes
+/// parsing lines with many samples markedly slower.
 #[inline]
 fn extract_genotype_subfield(sample_bytes: &[u8], genotype_field_index: usize) -> &[u8] {
     let mut subfield_rest = sample_bytes;
@@ -633,26 +619,39 @@ pub fn parse_trgt_vcf_record_borrowed<'a>(
     catalog_motifs_out: &mut Vec<&'a str>,
     scratch: &mut VcfRecordParseScratch,
 ) -> Result<(&'a str, bool), String> {
-    let mut rest = line.as_bytes();
-    let mut done = false;
+    // The columns, each found by searching the rest of the line for a tab with the memchr crate, which parses lines
+    // with many samples markedly faster than line.split('\t') or memchr::memchr_iter
+    let mut rest_of_line = Some(line);
+    let mut columns = std::iter::from_fn(|| {
+        let text = rest_of_line?;
+        Some(match memchr::memchr(b'\t', text.as_bytes()) {
+            Some(tab_position) => {
+                rest_of_line = Some(&text[tab_position + 1..]);
+                &text[..tab_position]
+            }
+            None => {
+                rest_of_line = None;
+                text
+            }
+        })
+    });
 
     // Columns 0..8: CHROM, POS, ID, REF, ALT, QUAL, FILTER, INFO
-    let mut fixed_columns: [&[u8]; 8] = [b""; 8];
+    let mut fixed_columns = [""; 8];
     for column in &mut fixed_columns {
-        *column = next_tab_field(&mut rest, &mut done)
-            .ok_or_else(|| check_column_count_error(line, number_of_samples).unwrap())?;
+        *column = columns.next().ok_or_else(|| check_column_count_error(line, number_of_samples).unwrap())?;
     }
     let [_, _, _, ref_field, alt_field, _, _, info_field] = fixed_columns;
 
     // If number_of_samples == 0, an optional FORMAT column (9th column) is allowed, but a 10th column is an error.
     let format_field = if number_of_samples == 0 {
-        let _optional_format = next_tab_field(&mut rest, &mut done);
-        if next_tab_field(&mut rest, &mut done).is_some() {
+        let _optional_format = columns.next();
+        if columns.next().is_some() {
             return Err(check_column_count_error(line, number_of_samples).unwrap());
         }
         None
     } else {
-        match next_tab_field(&mut rest, &mut done) {
+        match columns.next() {
             Some(f) => Some(f),
             None => return Err(check_column_count_error(line, number_of_samples).unwrap()),
         }
@@ -660,51 +659,24 @@ pub fn parse_trgt_vcf_record_borrowed<'a>(
 
     // Collect raw allele slices (without padding base) without copying or uppercasing
     raw_alleles_out.clear();
-    raw_alleles_out.push(ref_field.get(1..).unwrap_or(&[]));
-    if alt_field != b"." {
-        let mut alt_rest = alt_field;
-        loop {
-            match memchr::memchr(b',', alt_rest) {
-                Some(comma) => {
-                    raw_alleles_out.push(alt_rest[..comma].get(1..).unwrap_or(&[]));
-                    alt_rest = &alt_rest[comma + 1..];
-                }
-                None => {
-                    raw_alleles_out.push(alt_rest.get(1..).unwrap_or(&[]));
-                    break;
-                }
-            }
-        }
+    raw_alleles_out.push(ref_field.as_bytes().get(1..).unwrap_or(&[]));
+    if alt_field != "." {
+        raw_alleles_out.extend(alt_field.split(',').map(|alt_allele| alt_allele.as_bytes().get(1..).unwrap_or(&[])));
     }
-    // SAFETY: `info_field` is a subslice of valid UTF-8 `line` bounded by ASCII `\t` delimiters.
-    let info_str = unsafe { std::str::from_utf8_unchecked(info_field) };
     let mut tandem_repeat_id = None;
     let mut motifs_str = None;
-    for info_entry in info_str.split(';') {
+    for info_entry in info_field.split(';') {
         if let Some(value) = info_entry.strip_prefix("TRID=") {
             tandem_repeat_id = Some(value);
         } else if let Some(value) = info_entry.strip_prefix("MOTIFS=") {
             motifs_str = Some(value);
         }
     }
-    let tandem_repeat_id = match tandem_repeat_id {
-        Some(id) => id,
-        None => {
-            if let Some(col_err) = check_column_count_error(line, number_of_samples) {
-                return Err(col_err);
-            }
-            return Err("the INFO column has no TRID".to_string());
-        }
-    };
-    let motifs_str = match motifs_str {
-        Some(m) => m,
-        None => {
-            if let Some(col_err) = check_column_count_error(line, number_of_samples) {
-                return Err(col_err);
-            }
-            return Err("the INFO column has no MOTIFS".to_string());
-        }
-    };
+    let tandem_repeat_id = tandem_repeat_id
+        .ok_or_else(|| prefer_column_count_error(line, number_of_samples, "the INFO column has no TRID".to_string()))?;
+    let motifs_str = motifs_str.ok_or_else(|| {
+        prefer_column_count_error(line, number_of_samples, "the INFO column has no MOTIFS".to_string())
+    })?;
     catalog_motifs_out.clear();
     catalog_motifs_out.extend(motifs_str.split(','));
 
@@ -713,44 +685,31 @@ pub fn parse_trgt_vcf_record_borrowed<'a>(
     scratch.sample_genotypes.clear();
     let mut any_allele_carried = false;
 
-    if let Some(format_bytes) = format_field {
-        let genotype_field_index = if format_bytes == b"GT" || format_bytes.starts_with(b"GT:") {
-            0usize
-        } else {
-            // SAFETY: `format_bytes` is a subslice of valid UTF-8 `line` bounded by ASCII `\t`.
-            let format_str = unsafe { std::str::from_utf8_unchecked(format_bytes) };
-            match format_str.split(':').position(|key| key == "GT") {
-                Some(index) => index,
-                None => {
-                    if let Some(col_err) = check_column_count_error(line, number_of_samples) {
-                        return Err(col_err);
-                    }
-                    return Err("the FORMAT column has no GT field".to_string());
-                }
-            }
-        };
+    if let Some(format_field) = format_field {
+        let genotype_field_index = format_field.split(':').position(|key| key == "GT").ok_or_else(|| {
+            prefer_column_count_error(line, number_of_samples, "the FORMAT column has no GT field".to_string())
+        })?;
 
         scratch.sample_genotypes.ploidies.reserve(number_of_samples);
         scratch.sample_genotypes.allele_indices.reserve(number_of_samples * 2);
 
         let mut sample_index = 0usize;
-        while let Some(sample_bytes) = next_tab_field(&mut rest, &mut done) {
+        for sample_column in columns {
             if sample_index >= number_of_samples {
                 return Err(check_column_count_error(line, number_of_samples).unwrap());
             }
-            let (ploidy, carried) = match parse_genotype_bytes_into(
-                extract_genotype_subfield(sample_bytes, genotype_field_index),
+            let (ploidy, carried) = parse_genotype_bytes_into(
+                extract_genotype_subfield(sample_column.as_bytes(), genotype_field_index),
                 &mut scratch.sample_genotypes.allele_indices,
                 &mut scratch.is_allele_carried,
-            ) {
-                Ok(v) => v,
-                Err(error_message) => {
-                    if let Some(col_err) = check_column_count_error(line, number_of_samples) {
-                        return Err(col_err);
-                    }
-                    return Err(format!("sample {}: {}", sample_index + 1, error_message));
-                }
-            };
+            )
+            .map_err(|error_message| {
+                prefer_column_count_error(
+                    line,
+                    number_of_samples,
+                    format!("sample {}: {}", sample_index + 1, error_message),
+                )
+            })?;
             if ploidy != 2 {
                 scratch.sample_genotypes.all_diploid = false;
             }
@@ -949,18 +908,37 @@ mod tests {
         );
     }
 
+    fn path_to_test_data_file(file_name: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join(file_name)
+    }
+
+    /// Decompresses `compressed_bytes` with one thread and with four, and returns what `read` returns for each.
+    fn read_decompressed_with_one_and_with_four_threads<T>(
+        compressed_bytes: &[u8],
+        read: impl Fn(Box<dyn BufRead + Send>) -> T,
+    ) -> [T; 2] {
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap());
+        [None, Some(pool)].map(|thread_pool| {
+            read(decompress_if_gzip(Box::new(io::Cursor::new(compressed_bytes.to_vec())), thread_pool).unwrap())
+        })
+    }
+
+    fn read_whole_text(mut reader: Box<dyn BufRead + Send>) -> Vec<u8> {
+        let mut text = Vec::new();
+        reader.read_to_end(&mut text).unwrap();
+        text
+    }
+
     #[test]
     fn parallel_bgzf_reader_matches_plain_vcf_and_handles_concatenated_bgzf_and_plain_gzip() {
-        use std::path::PathBuf;
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("data");
-        let plain_bytes = std::fs::read(data_dir.join("small_trgt.vcf")).unwrap();
-        let bgzf_bytes = std::fs::read(data_dir.join("small_trgt.vcf.gz")).unwrap();
+        let plain_bytes = std::fs::read(path_to_test_data_file("small_trgt.vcf")).unwrap();
+        let bgzf_bytes = std::fs::read(path_to_test_data_file("small_trgt.vcf.gz")).unwrap();
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap());
 
         // Single BGZF file via open_vcf_for_reading_with_thread_pool
         let mut reader = open_vcf_for_reading_with_thread_pool(
-            data_dir.join("small_trgt.vcf.gz").to_str().unwrap(),
-            Some(Arc::clone(&pool)),
+            path_to_test_data_file("small_trgt.vcf.gz").to_str().unwrap(),
+            Some(pool),
         )
         .unwrap();
         let mut decompressed = Vec::new();
@@ -981,32 +959,15 @@ mod tests {
         combined_compressed.extend_from_slice(&BGZF_END_OF_FILE_MARKER);
         expected.extend_from_slice(b"TRAILING_PLAIN_GZIP\n");
 
-        for thread_pool in [None, Some(pool)] {
-            let mut reader =
-                decompress_if_gzip(Box::new(io::Cursor::new(combined_compressed.clone())), thread_pool).unwrap();
-            let mut actual = Vec::new();
-            reader.read_to_end(&mut actual).unwrap();
+        for actual in read_decompressed_with_one_and_with_four_threads(&combined_compressed, read_whole_text) {
             assert_eq!(actual, expected);
         }
     }
 
-    /// Decompresses `compressed_bytes` with one thread and with four, and returns both results.
-    fn decompress_with_one_and_with_several_threads(compressed_bytes: &[u8]) -> [io::Result<Vec<u8>>; 2] {
-        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap());
-        [None, Some(pool)].map(|thread_pool| {
-            let mut decompressed = Vec::new();
-            decompress_if_gzip(Box::new(io::Cursor::new(compressed_bytes.to_vec())), thread_pool)?
-                .read_to_end(&mut decompressed)?;
-            Ok(decompressed)
-        })
-    }
-
     #[test]
     fn bgzip_files_their_concatenations_and_plain_multi_member_gzip_files_are_read_in_full() {
-        use std::path::PathBuf;
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("data");
-        let plain_bytes = std::fs::read(data_dir.join("small_trgt.vcf")).unwrap();
-        let bgzf_bytes = std::fs::read(data_dir.join("small_trgt.vcf.gz")).unwrap();
+        let plain_bytes = std::fs::read(path_to_test_data_file("small_trgt.vcf")).unwrap();
+        let bgzf_bytes = std::fs::read(path_to_test_data_file("small_trgt.vcf.gz")).unwrap();
         assert!(bgzf_bytes.ends_with(&BGZF_END_OF_FILE_MARKER));
 
         let mut plain_multi_member_gzip_bytes = Vec::new();
@@ -1022,21 +983,18 @@ mod tests {
             (bgzf_bytes.repeat(2), plain_bytes.repeat(2)),
             (plain_multi_member_gzip_bytes, plain_bytes.clone()),
         ] {
-            for result in decompress_with_one_and_with_several_threads(&compressed_bytes) {
-                assert_eq!(result.unwrap(), expected_bytes);
+            for text in read_decompressed_with_one_and_with_four_threads(&compressed_bytes, read_whole_text) {
+                assert_eq!(text, expected_bytes);
             }
         }
     }
 
     #[test]
     fn a_bgzip_file_truncated_between_blocks_is_reported_after_the_same_lines_with_one_or_several_threads() {
-        use std::path::PathBuf;
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("data");
-        let bgzf_bytes = std::fs::read(data_dir.join("small_trgt.vcf.gz")).unwrap();
+        let bgzf_bytes = std::fs::read(path_to_test_data_file("small_trgt.vcf.gz")).unwrap();
         let without_the_end_of_file_marker =
             |bytes: &[u8]| bytes[..bytes.len() - BGZF_END_OF_FILE_MARKER.len()].to_vec();
 
-        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap());
         for truncated_bytes in [
             // After the second of the 5 data blocks (289 + 169 bytes)
             bgzf_bytes[..458].to_vec(),
@@ -1045,12 +1003,8 @@ mod tests {
             // After the last data block of 80 copies (480 blocks, in several parallel batches)
             without_the_end_of_file_marker(&bgzf_bytes.repeat(80)),
         ] {
-            let single_threaded_result = count_lines_before_error(
-                decompress_if_gzip(Box::new(io::Cursor::new(truncated_bytes.clone())), None).unwrap(),
-            );
-            let parallel_result = count_lines_before_error(
-                decompress_if_gzip(Box::new(io::Cursor::new(truncated_bytes)), Some(Arc::clone(&pool))).unwrap(),
-            );
+            let [single_threaded_result, parallel_result] =
+                read_decompressed_with_one_and_with_four_threads(&truncated_bytes, count_lines_before_error);
             assert_eq!(
                 single_threaded_result.1.as_deref(),
                 Some("the file ends without the BGZF end-of-file marker, so it looks truncated")
@@ -1076,11 +1030,9 @@ mod tests {
 
     #[test]
     fn a_damaged_bgzf_block_mid_file_is_reported_after_the_same_lines_with_one_or_several_threads() {
-        use std::path::PathBuf;
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("data");
         // small_trgt.vcf.gz has 5 data blocks and an empty end-of-file block, so 80 copies have 480 blocks, which the
         // parallel reader decompresses in batches of 64
-        let bgzf_bytes = std::fs::read(data_dir.join("small_trgt.vcf.gz")).unwrap().repeat(80);
+        let bgzf_bytes = std::fs::read(path_to_test_data_file("small_trgt.vcf.gz")).unwrap().repeat(80);
         let block_start_and_size = |block_index: usize| {
             let mut block_start = 0;
             for _ in 0..block_index {
@@ -1097,14 +1049,9 @@ mod tests {
         let (block_start, block_size) = block_start_and_size(100);
         let truncated_bytes = bgzf_bytes[..block_start + block_size / 2].to_vec();
 
-        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap());
         for damaged_bytes in [bytes_with_a_wrong_checksum, truncated_bytes] {
-            let single_threaded_result = count_lines_before_error(
-                decompress_if_gzip(Box::new(io::Cursor::new(damaged_bytes.clone())), None).unwrap(),
-            );
-            let parallel_result = count_lines_before_error(
-                decompress_if_gzip(Box::new(io::Cursor::new(damaged_bytes)), Some(Arc::clone(&pool))).unwrap(),
-            );
+            let [single_threaded_result, parallel_result] =
+                read_decompressed_with_one_and_with_four_threads(&damaged_bytes, count_lines_before_error);
             assert!(single_threaded_result.1.is_some(), "{:?}", single_threaded_result);
             // Each copy of the file has 13 lines, and the damage is in the 13th or 17th copy
             assert!(single_threaded_result.0 >= 12 * 13, "{:?}", single_threaded_result);

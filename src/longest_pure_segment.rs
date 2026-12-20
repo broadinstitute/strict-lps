@@ -120,6 +120,34 @@ pub struct StreamingPhaseScratch {
     phase_offsets_by_unit: Vec<usize>,
 }
 
+impl StreamingPhaseScratch {
+    /// Forgets every run and makes room for `number_of_phases` phases. A phase holds the copies whose start positions
+    /// are equal modulo the motif length, since a copy can only continue the run of the copy one motif length before it.
+    fn reset_phases(&mut self, number_of_phases: usize) {
+        self.last_end_by_phase.clear();
+        self.last_end_by_phase.resize(number_of_phases, usize::MAX);
+        self.run_length_by_phase.clear();
+        self.run_length_by_phase.resize(number_of_phases, 0);
+    }
+
+    /// Records a copy of a motif in its phase and returns the number of consecutive copies in the run it ends: one more
+    /// than the run of the phase's previous copy if that copy ends where this one starts, else 1. Copies must be
+    /// recorded in increasing order of start position within each phase.
+    ///
+    /// Args:
+    ///     phase: the index of the copy's phase among the phases made by [`Self::reset_phases`]
+    ///     start_position: the copy's start position
+    ///     motif_length: the motif's length
+    #[inline]
+    fn record_copy(&mut self, phase: usize, start_position: usize, motif_length: usize) -> u32 {
+        let run_length =
+            if self.last_end_by_phase[phase] == start_position { self.run_length_by_phase[phase] + 1 } else { 1 };
+        self.last_end_by_phase[phase] = start_position + motif_length;
+        self.run_length_by_phase[phase] = run_length;
+        run_length
+    }
+}
+
 /// A precompiled searcher for one uppercase motif, built once per record and reused across every allele.
 ///
 /// Fuses searching and strict-LPS run counting into a single streaming pass with zero per-occurrence heap
@@ -227,25 +255,10 @@ impl<'a> PreparedMotifSearcher<'a> {
 
         // Self-overlapping motif: SIMD `memmem` skips non-matching spans; once a match is found, KMP continues while
         // `matched > 0` and streams occurrences into an O(m) phase table.
-        scratch.last_end_by_phase.clear();
-        scratch.last_end_by_phase.resize(m, usize::MAX);
-        scratch.run_length_by_phase.clear();
-        scratch.run_length_by_phase.resize(m, 0);
-
-        let last_end_by_phase = &mut scratch.last_end_by_phase;
-        let run_length_by_phase = &mut scratch.run_length_by_phase;
+        scratch.reset_phases(m);
         let mut longest_run = 0u32;
-
         let mut record_match = |start_position: usize| {
-            let phase = start_position % m;
-            let run_length =
-                if last_end_by_phase[phase] == start_position { run_length_by_phase[phase] + 1 } else { 1 };
-            let end_position = start_position + m;
-            last_end_by_phase[phase] = end_position;
-            run_length_by_phase[phase] = run_length;
-            if run_length > longest_run {
-                longest_run = run_length;
-            }
+            longest_run = longest_run.max(scratch.record_copy(start_position % m, start_position, m));
         };
 
         let border_after_full_match = self.kmp_lps[m - 1];
@@ -320,25 +333,14 @@ pub fn compute_longest_pure_segment_repeat_counts_into(
         scratch.phase_offsets_by_unit.push(total_phases);
         total_phases += unit_searcher.pattern_length(unit_index);
     }
-    scratch.last_end_by_phase.clear();
-    scratch.last_end_by_phase.resize(total_phases, usize::MAX);
-    scratch.run_length_by_phase.clear();
-    scratch.run_length_by_phase.resize(total_phases, 0);
-
-    let phase_offsets_by_unit = &scratch.phase_offsets_by_unit;
-    let last_end_by_phase = &mut scratch.last_end_by_phase;
-    let run_length_by_phase = &mut scratch.run_length_by_phase;
+    scratch.reset_phases(total_phases);
 
     unit_searcher.find_all_occurrences(sequence, |unit_index, start_position| {
         let unit_length = unit_searcher.pattern_length(unit_index);
         let phase = if unit_length == 1 { 0 } else { start_position % unit_length };
-        let slot = phase_offsets_by_unit[unit_index] + phase;
-        let run_length = if last_end_by_phase[slot] == start_position { run_length_by_phase[slot] + 1 } else { 1 };
-        last_end_by_phase[slot] = start_position + unit_length;
-        run_length_by_phase[slot] = run_length;
-        if run_length > longest_run_by_unit[unit_index] {
-            longest_run_by_unit[unit_index] = run_length;
-        }
+        let run_length =
+            scratch.record_copy(scratch.phase_offsets_by_unit[unit_index] + phase, start_position, unit_length);
+        longest_run_by_unit[unit_index] = longest_run_by_unit[unit_index].max(run_length);
     });
 }
 

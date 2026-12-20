@@ -63,9 +63,10 @@ pub fn format_header_line(sample_names: &[String]) -> String {
     header_line
 }
 
-/// Appends one output row using compact genotypes and `itoa` / pre-formatted per-allele counts. Each sample's value is
-/// the values of its alleles in GT order joined by ",", with "." for a missing allele, like trgt-lps 0.11.0. So a
-/// diploid no-call (`./.`) gives ".,." and a haploid one (`.`) gives ".".
+/// Appends one output row using compact genotypes, formatting each allele's count once and copying its bytes for every
+/// sample that carries the allele. Each sample's value is the values of its alleles in GT order joined by ",", with "."
+/// for a missing allele, like trgt-lps 0.11.0. So a diploid no-call (`./.`) gives ".,." and a haploid one (`.`) gives
+/// ".".
 fn append_output_row_compact(
     output: &mut Vec<u8>,
     tandem_repeat_id: &[u8],
@@ -74,104 +75,57 @@ fn append_output_row_compact(
     repeat_count_by_allele_index: &[u32],
     formatted_counts: &mut Vec<FormattedCount>,
 ) {
-    let number_of_samples = genotypes.number_of_samples();
-    let number_of_alleles = repeat_count_by_allele_index.len();
-
-    // When there are more than a handful of samples, pre-format each allele's count once and copy its bytes per sample
-    if number_of_samples > 4 && number_of_alleles > 0 {
-        formatted_counts.clear();
-        formatted_counts.reserve(number_of_alleles);
-        let mut integer_buffer = itoa::Buffer::new();
-        let mut max_digits = 1usize;
-        for &count in repeat_count_by_allele_index {
-            let formatted = integer_buffer.format(count).as_bytes();
-            let mut entry = FormattedCount::default();
-            entry.bytes[..formatted.len()].copy_from_slice(formatted);
-            entry.len = formatted.len() as u8;
-            if formatted.len() > max_digits {
-                max_digits = formatted.len();
-            }
-            formatted_counts.push(entry);
-        }
-        let estimated_row_bytes = tandem_repeat_id.len()
+    formatted_counts.clear();
+    let mut integer_buffer = itoa::Buffer::new();
+    let mut max_digits = 1usize;
+    for &count in repeat_count_by_allele_index {
+        let formatted = integer_buffer.format(count).as_bytes();
+        let mut entry = FormattedCount::default();
+        entry.bytes[..formatted.len()].copy_from_slice(formatted);
+        entry.len = formatted.len() as u8;
+        max_digits = max_digits.max(formatted.len());
+        formatted_counts.push(entry);
+    }
+    output.reserve(
+        tandem_repeat_id.len()
             + 1
             + motif.len()
-            + number_of_samples
+            + genotypes.number_of_samples()
             + genotypes.allele_indices.len() * (max_digits + 1)
-            + 1;
-        output.reserve(estimated_row_bytes);
-        output.extend_from_slice(tandem_repeat_id);
-        output.push(b'\t');
-        output.extend_from_slice(motif);
-
-        if genotypes.all_diploid {
-            for pair in genotypes.allele_indices.chunks_exact(2) {
-                output.push(b'\t');
-                let a0 = pair[0];
-                if a0 == MISSING_ALLELE_INDEX {
-                    output.push(b'.');
-                } else {
-                    let fc = &formatted_counts[a0 as usize];
-                    output.extend_from_slice(&fc.bytes[..fc.len as usize]);
-                }
-                output.push(b',');
-                let a1 = pair[1];
-                if a1 == MISSING_ALLELE_INDEX {
-                    output.push(b'.');
-                } else {
-                    let fc = &formatted_counts[a1 as usize];
-                    output.extend_from_slice(&fc.bytes[..fc.len as usize]);
-                }
-            }
-        } else {
-            let mut offset = 0usize;
-            for &ploidy in &genotypes.ploidies {
-                output.push(b'\t');
-                let ploidy = ploidy as usize;
-                for position in 0..ploidy {
-                    if position > 0 {
-                        output.push(b',');
-                    }
-                    let allele_index = genotypes.allele_indices[offset + position];
-                    if allele_index == MISSING_ALLELE_INDEX {
-                        output.push(b'.');
-                    } else {
-                        let fc = &formatted_counts[allele_index as usize];
-                        output.extend_from_slice(&fc.bytes[..fc.len as usize]);
-                    }
-                }
-                offset += ploidy;
-            }
-        }
-        output.push(b'\n');
-        return;
-    }
-
-    // Small sample count (e.g. single-sample VCF): format inline with itoa
-    let mut integer_buffer = itoa::Buffer::new();
-    output
-        .reserve(tandem_repeat_id.len() + 1 + motif.len() + genotypes.allele_indices.len() * 6 + number_of_samples + 1);
+            + 1,
+    );
     output.extend_from_slice(tandem_repeat_id);
     output.push(b'\t');
     output.extend_from_slice(motif);
-    let mut offset = 0usize;
-    for &ploidy in &genotypes.ploidies {
-        output.push(b'\t');
-        let ploidy = ploidy as usize;
-        for position in 0..ploidy {
-            if position > 0 {
-                output.push(b',');
-            }
-            let allele_index = genotypes.allele_indices[offset + position];
-            if allele_index == MISSING_ALLELE_INDEX {
-                output.push(b'.');
-            } else {
-                output.extend_from_slice(
-                    integer_buffer.format(repeat_count_by_allele_index[allele_index as usize]).as_bytes(),
-                );
-            }
+
+    let append_allele_value = |output: &mut Vec<u8>, allele_index: u32| {
+        if allele_index == MISSING_ALLELE_INDEX {
+            output.push(b'.');
+        } else {
+            let formatted_count = &formatted_counts[allele_index as usize];
+            output.extend_from_slice(&formatted_count.bytes[..formatted_count.len as usize]);
         }
-        offset += ploidy;
+    };
+    if genotypes.all_diploid {
+        for pair in genotypes.allele_indices.chunks_exact(2) {
+            output.push(b'\t');
+            append_allele_value(output, pair[0]);
+            output.push(b',');
+            append_allele_value(output, pair[1]);
+        }
+    } else {
+        let mut offset = 0usize;
+        for &ploidy in &genotypes.ploidies {
+            output.push(b'\t');
+            let ploidy = ploidy as usize;
+            for (position, &allele_index) in genotypes.allele_indices[offset..offset + ploidy].iter().enumerate() {
+                if position > 0 {
+                    output.push(b',');
+                }
+                append_allele_value(output, allele_index);
+            }
+            offset += ploidy;
+        }
     }
     output.push(b'\n');
 }
@@ -437,7 +391,7 @@ mod tests {
     #[test]
     fn sample_values_follow_the_genotype_order() {
         let repeat_count_by_allele_index = [13, 16, 3];
-        // One sample at a time, and the same samples together (more than 4 samples use pre-formatted counts)
+        // One sample at a time, and the same samples together
         let sample_genotypes: [&[Option<u32>]; 5] =
             [&[Some(0), Some(1)], &[Some(1), Some(0)], &[Some(2), None], &[None, Some(2)], &[Some(1)]];
         let expected_sample_values = ["13,16", "16,13", "3,.", ".,3", "16"];
@@ -651,9 +605,9 @@ mod tests {
 
     #[test]
     fn many_samples_with_lowercase_alleles_and_four_discovered_units_in_all_diploid_and_mixed_ploidy_records() {
-        // Exercises pre-formatted allele counts (>4 samples), lowercase alleles and >3 discovered units (searched all
-        // at once). REF: CAG x3, then CCG x4, TTG x4 and AAC x4 (discovered as GCC x4 and GTT x4, since those runs
-        // start at the G before them), then CAACCG x3. ALT: CAG x5, with none of the discovered units.
+        // Exercises lowercase alleles and >3 discovered units (searched all at once). REF: CAG x3, then CCG x4, TTG x4
+        // and AAC x4 (discovered as GCC x4 and GTT x4, since those runs start at the G before them), then CAACCG x3.
+        // ALT: CAG x5, with none of the discovered units.
         let ref_allele = format!(
             "t{}{}{}{}{}",
             "cag".repeat(3),
