@@ -196,12 +196,44 @@ fn threads_have_no_effect_on_a_sequence() {
 }
 
 #[test]
-fn only_known_motifs_with_a_sequence_is_an_error() {
+fn only_known_motifs_with_a_sequence_and_no_motifs_is_an_error() {
     let output = run_strict_lps(&["--only-known-motifs", "TTCAGCAGCAGCAGCAGTT"]);
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let error_message = String::from_utf8_lossy(&output.stderr);
     assert!(error_message.contains("--only-known-motifs can't be used with a sequence"), "{}", error_message);
+}
+
+#[test]
+fn a_sequence_with_motifs_reports_each_catalog_motif_then_each_discovered_unit() {
+    // (AAG)6 (AAGAGG)10 (AAG)3: the AAG run includes the first AAG of the first AAGAGG, and the GAAGAG run starts at
+    // the G before the first AAGAGG
+    let sequence = ["AAG".repeat(6), "AAGAGG".repeat(10), "AAG".repeat(3)].concat();
+    assert_eq!(run_strict_lps_and_get_its_output(&["--motifs", "AAG", &sequence]), "AAG x 7\nGAAGAG x 10\n");
+    assert_eq!(
+        run_strict_lps_and_get_its_output(&["--motifs", "aag,CCG", &sequence]),
+        "AAG x 7\nCCG x 0\nGAAGAG x 10\n"
+    );
+    assert_eq!(
+        run_strict_lps_and_get_its_output(&["--only-known-motifs", "--motifs", "AAG,CCG", &sequence]),
+        "AAG x 7\nCCG x 0\n"
+    );
+}
+
+#[test]
+fn motifs_that_are_not_sequences_and_motifs_with_a_vcf_are_errors() {
+    let vcf_path = path_to_test_data_file("small_trgt.vcf");
+    for (arguments, expected_error_message) in [
+        (["--motifs", "AAG,", "AAGAAGAAG"], "--motifs: '' isn't a sequence of A, C, G and T"),
+        (["--motifs", "AAN", "AAGAAGAAG"], "--motifs: 'AAN' isn't a sequence of A, C, G and T"),
+        (["--motifs", "AAG", vcf_path.to_str().unwrap()], "--motifs can only be used with a sequence"),
+    ] {
+        let output = run_strict_lps(&arguments);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error_message = String::from_utf8_lossy(&output.stderr);
+        assert!(error_message.contains(expected_error_message), "{}", error_message);
+    }
 }
 
 #[test]

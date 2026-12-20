@@ -8,7 +8,9 @@ use rayon::prelude::*;
 use strict_lps::cloud_storage_reading::is_cloud_storage_url;
 use strict_lps::output_writing::OutputDestination;
 use strict_lps::record_processing::{format_header_line, parse_and_compute_output_rows_into, RecordProcessingScratch};
-use strict_lps::sequence_input::{describe_longest_repeat_in_sequence, parse_nucleotide_sequence};
+use strict_lps::sequence_input::{
+    describe_longest_repeat_in_sequence, describe_motif_repeats_in_sequence, parse_nucleotide_sequence,
+};
 use strict_lps::vcf_reading::{open_vcf_for_reading_with_thread_pool, parse_sample_names_from_header_line};
 
 /// Records are grouped into batches of at most this many records for parallel processing.
@@ -30,7 +32,7 @@ const SINGLE_THREAD_OUTPUT_FLUSH_BYTES: usize = 64 * 1024;
 /// single-sample or multi-sample). It outputs a table with one row per (locus, motif) pair and one column per sample,
 /// indicating how many repeats of that motif are present in the longest pure segment (LPS) on each haplotype in the
 /// given sample. Alternatively, you can provide a literal DNA sequence on the command line instead of the VCF path to
-/// see how the tool parses it.
+/// see how the tool parses it, adding --motifs to see what it would report for a VCF allele with those catalog motifs.
 #[derive(Parser)]
 #[command(name = "strict-lps", version)]
 struct CommandLineArguments {
@@ -38,9 +40,14 @@ struct CommandLineArguments {
     #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     threads: u32,
 
-    /// Only report the motifs in INFO/MOTIFS, and skip the search for other repeat units
+    /// Only report the motifs in INFO/MOTIFS (or --motifs), and skip the search for other repeat units
     #[arg(long)]
     only_known_motifs: bool,
+
+    /// With a sequence: the catalog motifs, comma-separated like INFO/MOTIFS (e.g. CAG,CCG). Each one's LPS is
+    /// reported, followed by the LPS of the other repeat units found in the sequence
+    #[arg(long, value_name = "MOTIFS", value_delimiter = ',')]
+    motifs: Vec<String>,
 
     /// Write the table to this file instead of stdout, gzipped if the name ends in .gz
     #[arg(long, value_name = "FILE")]
@@ -195,6 +202,11 @@ fn run(command_line_arguments: &CommandLineArguments) -> Result<(), String> {
     if is_cloud_storage_url(vcf_path_or_sequence)
         || std::fs::metadata(vcf_path_or_sequence).is_ok_and(|metadata| !metadata.is_dir())
     {
+        if !command_line_arguments.motifs.is_empty() {
+            return Err(
+                "--motifs can only be used with a sequence, since a VCF's motifs come from INFO/MOTIFS".to_string()
+            );
+        }
         return process_vcf(
             vcf_path_or_sequence,
             command_line_arguments.threads,
@@ -205,11 +217,26 @@ fn run(command_line_arguments: &CommandLineArguments) -> Result<(), String> {
     let Some(sequence) = parse_nucleotide_sequence(vcf_path_or_sequence) else {
         return Err(describe_argument_that_is_neither_a_file_nor_a_sequence(vcf_path_or_sequence));
     };
-    if command_line_arguments.only_known_motifs {
-        return Err("--only-known-motifs can't be used with a sequence, which has no catalog motifs".to_string());
+    let catalog_motifs = command_line_arguments
+        .motifs
+        .iter()
+        .map(|motif| {
+            parse_nucleotide_sequence(motif)
+                .ok_or_else(|| format!("--motifs: '{}' isn't a sequence of A, C, G and T", motif))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if command_line_arguments.only_known_motifs && catalog_motifs.is_empty() {
+        return Err(
+            "--only-known-motifs can't be used with a sequence unless --motifs gives its catalog motifs".to_string()
+        );
     }
+    let description = if catalog_motifs.is_empty() {
+        describe_longest_repeat_in_sequence(&sequence)
+    } else {
+        describe_motif_repeats_in_sequence(&sequence, &catalog_motifs, command_line_arguments.only_known_motifs)
+    };
     let mut output_writer = BufWriter::new(OutputDestination::open(output_path)?);
-    write_output(&mut output_writer, format!("{}\n", describe_longest_repeat_in_sequence(&sequence)).as_bytes())?;
+    write_output(&mut output_writer, format!("{}\n", description).as_bytes())?;
     finish_output(output_writer)
 }
 

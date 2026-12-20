@@ -22,7 +22,8 @@ Besides the motifs listed in the VCF's `INFO/MOTIFS` field, it also looks for ot
 length is close to, or a multiple of, a catalog motif's length (see [below](#discovery-of-additional-novel-motifs)).
 Use `--only-known-motifs` to turn this off.
 
-You can also give it a DNA sequence instead of a VCF to quickly see its longest repeat.
+You can also give it a DNA sequence instead of a VCF to quickly see its longest repeat, or, with `--motifs`, what it
+would report for an allele with that sequence.
 
 ## Installation
 
@@ -38,14 +39,15 @@ Prebuilt binaries for Linux (x86_64) and macOS are also available on the [Releas
 
 ```
 strict-lps [--threads N] [--only-known-motifs] [--output lps.tsv.gz] <TRGT_VCF>
-strict-lps <SEQUENCE>
+strict-lps [--motifs MOTIF1,MOTIF2,... [--only-known-motifs]] <SEQUENCE>
 ```
 
 - `<TRGT_VCF>`: a VCF from TRGT 1.0 or later, plain text, gzipped or bgzipped. It can be a local file, a pipe such as
   `<(bcftools view ...)`, or a `gs://` or `s3://` URL.
 - `<SEQUENCE>`: a DNA sequence of A, C, G and T.
 - `--threads N`: number of threads to use (default 1).
-- `--only-known-motifs`: only report the motifs in `INFO/MOTIFS`, like TRGT-LPS.
+- `--only-known-motifs`: only report the motifs in `INFO/MOTIFS` (or `--motifs`), like TRGT-LPS.
+- `--motifs MOTIF1,MOTIF2,...`: with a sequence, the catalog motifs, comma-separated like `INFO/MOTIFS`.
 - `--output FILE`: write the table to this file instead of stdout. A name ending in `.gz` gets gzipped output.
 
 ### Cloud storage
@@ -86,6 +88,16 @@ $ strict-lps TTCAGCAGCAGCAGCAGTT
 CAG x 5
 $ strict-lps ACGTACGTTGCA
 no repeat found
+```
+
+With `--motifs`, it instead prints the LPS of each of those motifs, followed by the LPS of each motif discovered in the
+sequence, in the same order as the rows of a VCF record whose allele is that sequence. For example, for
+`(AAG)6(AAGAGG)10(AAG)3`:
+
+```
+$ strict-lps --motifs AAG AAGAAGAAGAAGAAGAAGAAGAGGAAGAGGAAGAGGAAGAGGAAGAGGAAGAGGAAGAGGAAGAGGAAGAGGAAGAGGAAGAAGAAG
+AAG x 7
+GAAGAG x 10
 ```
 
 ## How values are computed
