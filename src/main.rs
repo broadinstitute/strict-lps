@@ -28,8 +28,9 @@ const SINGLE_THREAD_OUTPUT_FLUSH_BYTES: usize = 64 * 1024;
 
 /// Computes the longest uninterrupted run of each repeat motif in the allele sequences of a TRGT VCF (either
 /// single-sample or multi-sample). It outputs a table with one row per (locus, motif) pair and one column per sample,
-/// indicating how many repeats of the given motif that sample has on each haplotype. Alternatively, you can provide a
-/// literal DNA sequence on the command line instead of the VCF path to see how the tool parses it.
+/// indicating how many repeats of that motif are present in the longest pure segment (LPS) on each haplotype in the
+/// given sample. Alternatively, you can provide a literal DNA sequence on the command line instead of the VCF path to
+/// see how the tool parses it.
 #[derive(Parser)]
 #[command(name = "strict-lps", version)]
 struct CommandLineArguments {
