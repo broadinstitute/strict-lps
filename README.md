@@ -1,7 +1,7 @@
 # strict-lps
 
-[![Release binaries](https://github.com/bw2/strict-lps/actions/workflows/release.yml/badge.svg)](https://github.com/bw2/strict-lps/actions/workflows/release.yml)
-[![Docker Build](https://github.com/bw2/strict-lps/actions/workflows/docker.yml/badge.svg)](https://github.com/bw2/strict-lps/actions/workflows/docker.yml)
+[![Release binaries](https://github.com/broadinstitute/strict-lps/actions/workflows/release.yml/badge.svg)](https://github.com/broadinstitute/strict-lps/actions/workflows/release.yml)
+[![Docker Build](https://github.com/broadinstitute/strict-lps/actions/workflows/docker.yml/badge.svg)](https://github.com/broadinstitute/strict-lps/actions/workflows/docker.yml)
 
 Latest docker images:
 
@@ -25,10 +25,10 @@ For easier testing, `strict-lps` also allows a literal DNA sequence to be specif
 With [Rust](https://www.rust-lang.org/tools/install) 1.87 or later installed:
 
 ```
-cargo install --git https://github.com/bw2/strict-lps
+cargo install --git https://github.com/broadinstitute/strict-lps
 ```
 
-Prebuilt binaries for Linux (x86_64) and macOS are also available on the [Releases page](https://github.com/bw2/strict-lps/releases/latest).
+Prebuilt binaries for Linux (x86_64) and macOS are also available on the [Releases page](https://github.com/broadinstitute/strict-lps/releases/latest).
 
 ## Usage
 
