@@ -1,6 +1,6 @@
 [package]
 name = "strict-lps"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 # The oldest Rust version strict-lps has been built and tested with. Resolver 3 picks dependency versions that support it.
 rust-version = "1.87"
