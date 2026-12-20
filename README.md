@@ -132,9 +132,7 @@ VCF records shows that it:
 
 ## Differences from calculateLPS.py
 
-[`calculateLPS.py`](https://github.com/ZuchnerLab/AoU_TRs_PLVI_Manuscript/blob/main/scripts/calculateLPS.py)
-(`_find_top_lps_for_allele`) was published with [Danzi et al. 2025](https://www.biorxiv.org/content/10.1101/2025.01.06.631535v3)
-and used to process the TRGT calls in the AoU phase 1 and phase 2 long-read datasets. Compared with `strict-lps`, it:
+[`calculateLPS.py`](https://github.com/ZuchnerLab/AoU_TRs_PLVI_Manuscript/blob/main/scripts/calculateLPS.py) (`_find_top_lps_for_allele`) was published with [Danzi et al. 2025](https://www.biorxiv.org/content/10.1101/2025.01.06.631535v3) and used to process the TRGT calls in the AoU phase 1 and phase 2 long-read datasets. Compared with `strict-lps`, it:
 
 - **Reports one motif per allele**: usually the one with the longest run, which isn't necessarily the catalog motif.
   `strict-lps` reports every catalog motif plus any discovered motifs.
