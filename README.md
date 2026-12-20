@@ -7,9 +7,9 @@ Latest docker images:
 
 ```
 strict-lps only:
-   weisburd/strict-lps@sha256:16c228349ac7526a0c402fc73778c61722b01dc157fba591241eb68e9b7a4fdf
+   weisburd/strict-lps@sha256:6a806f3e95ebe7807bcee34b32be4106a4a812f2506538cd6e60197276618dad
 strict-lps + TRGT + str-analysis scripts:
-   weisburd/str-analysis-with-trgt@sha256:ade07f1b503829e1aa312bff09a79e6249ff767ca1da1d77d173f2b850c06f63
+   weisburd/str-analysis-with-trgt@sha256:9ffbbfe012bceb095be756dc8706f4127d6e849b0e7d755a1e1c92c9f87ef834
 ```
 
 `strict-lps` reads a [TRGT](https://github.com/PacificBiosciences/trgt) VCF and reports, for each repeat motif in each
