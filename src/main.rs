@@ -26,29 +26,33 @@ const WRITE_BUFFER_SIZE_IN_BYTES: usize = 1 << 20;
 /// Flush threshold for single-threaded streaming output buffer.
 const SINGLE_THREAD_OUTPUT_FLUSH_BYTES: usize = 64 * 1024;
 
-/// Computes the strict longest pure segment (LPS) of each motif in each allele of a TRGT VCF: the largest number of
-/// consecutive exact copies of the motif, starting at any position. Writes a table to stdout or to the --output file,
-/// with a row for each motif in INFO/MOTIFS, then a row for each other repeat unit found in the alleles whose length is
-/// near or a multiple of a motif's length. Given a nucleotide sequence instead of a VCF, prints the repeat whose strict
-/// run covers the most bases.
+/// Finds the longest uninterrupted run of each repeat motif in each allele of a TRGT VCF, and reports how many copies it
+/// has: the strict longest pure segment (LPS).
+///
+/// The output has one row per motif in INFO/MOTIFS, then one row per other repeat unit found in the alleles whose
+/// length is close to, or a multiple of, a catalog motif's length. Each sample's column lists the counts for its alleles
+/// in GT order, e.g. 13,16.
+///
+/// You can also pass a DNA sequence instead of a VCF to get the repeat that covers the most bases in it. For example,
+/// strict-lps TTCAGCAGCAGCAGCAGTT prints CAG x 5.
 #[derive(Parser)]
 #[command(name = "strict-lps", version)]
 struct CommandLineArguments {
-    /// Number of threads
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    /// Number of threads to use
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     threads: u32,
 
-    /// Only look for motifs listed in the MOTIFS field of the VCF's INFO column. Don't search for runs of other novel
-    /// motifs within the allele sequences.
+    /// Only report the motifs in INFO/MOTIFS, and skip the search for other repeat units
     #[arg(long)]
     only_known_motifs: bool,
 
-    /// Write the output to this file instead of stdout. A path ending in .gz gets gzip-compressed output
-    #[arg(long)]
+    /// Write the table to this file instead of stdout, gzipped if the name ends in .gz
+    #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
 
-    /// The path of a TRGT VCF (plain text, gzip or bgzip), or a nucleotide sequence consisting of A's, C's, G's and
-    /// T's (lowercase or uppercase). The path can be local, gs://, or s3://.
+    /// A TRGT VCF (plain, gzipped or bgzipped) as a local path or a gs:// or s3:// URL, or a DNA sequence such as
+    /// CAGCAGCAG
+    #[arg(value_name = "VCF_OR_SEQUENCE")]
     trgt_vcf_or_sequence: String,
 }
 

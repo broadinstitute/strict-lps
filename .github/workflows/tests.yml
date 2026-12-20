@@ -1,0 +1,26 @@
+name: Tests
+
+# Checks the formatting, runs clippy and runs the unit and integration tests on every push and pull request to main
+# that changes the code or the tests.
+on:
+  push:
+    branches: [main]
+    paths: [src/**, tests/**, Cargo.toml, Cargo.lock, rustfmt.toml, .github/workflows/tests.yml]
+  pull_request:
+    branches: [main]
+    paths: [src/**, tests/**, Cargo.toml, Cargo.lock, rustfmt.toml, .github/workflows/tests.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Run the unit and integration tests
+        run: cargo test --locked

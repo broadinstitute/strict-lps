@@ -7,8 +7,8 @@
 //! covering at least MINIMUM_NUMBER_OF_BASES_FOR_DISCOVERY bases. Its unit is the first `k` bases of the segment.
 //!
 //! In VCF mode, every candidate in the whole allele is reported, even when candidates overlap each other or copies of a
-//! catalog motif, as long as its unit length is allowed and its unit isn't a rotation of a catalog motif. For each
-//! catalog motif length `L`, the allowed unit lengths are:
+//! catalog motif, as long as its unit length is allowed, its unit has only the bases A, C, G and T, and its unit isn't
+//! a rotation of a catalog motif. For each catalog motif length `L`, the allowed unit lengths are:
 //! - the tolerance window `L ± T(L)`: `±0` for `L <= 4`, `±1` for `5..=9`, `±2` for `10..=17`, and
 //!   `±min(20, max(3, (L + 5) / 10))` for `L >= 18`;
 //! - the exact integer multiples `2*L, 3*L, ...` when `L >= 2`.
@@ -274,8 +274,9 @@ pub fn find_repeat_run_covering_the_most_bases(sequence: &[u8]) -> Option<Discov
 }
 
 /// Calls `on_discovered_unit` with the unit of every candidate in `allele` whose unit length is allowed for
-/// `catalog_motifs` and whose unit isn't a rotation of a catalog motif (see the module docs), in order of unit length
-/// and then of start position. The same unit, or rotations of it, can be reported more than once.
+/// `catalog_motifs`, whose unit has only the bases A, C, G and T, and whose unit isn't a rotation of a catalog motif (see
+/// the module docs), in order of unit length and then of start position. The same unit, or rotations of it, can be
+/// reported more than once.
 ///
 /// Args:
 ///     allele: the uppercase allele sequence
@@ -307,7 +308,10 @@ pub fn discover_repeat_units_in_allele<'a>(
     );
     for run in &scratch.candidate_runs {
         let unit = run.unit(allele);
-        if !catalog_motifs.iter().any(|&catalog_motif| is_rotation_of(unit, catalog_motif)) {
+        // A unit with an unknown base, such as N in NNNNNNNNNN or CAN in CANCANCAN, isn't a real repeat
+        if unit.iter().all(|base| matches!(base, b'A' | b'C' | b'G' | b'T'))
+            && !catalog_motifs.iter().any(|&catalog_motif| is_rotation_of(unit, catalog_motif))
+        {
             on_discovered_unit(unit);
         }
     }
@@ -528,6 +532,14 @@ mod tests {
         let sequence = [b"AAG".repeat(6), b"AAGAGG".repeat(10), b"AAG".repeat(3)].concat();
         assert_eq!(discover_units(&sequence, &[b"AAG"]), vec!["GAAGAG"]);
         assert_eq!(discover_units(&sequence, &[b"AAG", b"AAGAGG"]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn units_with_bases_other_than_a_c_g_and_t_are_not_discovered() {
+        assert_eq!(discover_units(b"AAAAAANNNNNNNNNNNNAAAAAA", &[b"C"]), Vec::<String>::new());
+        assert_eq!(discover_units(b"TCAGCAGCANCANCANCAN", &[b"CAG"]), Vec::<String>::new());
+        // A run of A, C, G and T next to Ns is still discovered
+        assert_eq!(discover_units(b"NNNNCCGCCGCCGNNNN", &[b"CAG"]), vec!["CCG"]);
     }
 
     #[test]
