@@ -93,15 +93,12 @@ no repeat found
 ### LPS
 
 A motif's LPS in an allele is the largest number of back-to-back copies of the motif, with no interruptions, starting
-anywhere in the allele, or 0 if the motif doesn't occur. Overlapping copies are considered, so motifs that can overlap
-themselves, like ATATA, are counted correctly.
+anywhere in the allele, or 0 if the motif isn't present at all. 
 
 ### Discovery of additional novel motifs
 
 In each allele, `strict-lps` finds every uninterrupted run of a repeat that has at least 3 copies and spans at least
-9 bp, much like [colab-repeat-finder](https://github.com/broadinstitute/colab-repeat-finder)'s
-`perfect_repeat_finder.py`. It reports the run's motif if its length is allowed at the locus, and if it isn't a rotation
-of a catalog motif (like AGA at an AAG locus) or a repeat of a shorter motif (like ATAT).
+9 bp, much like [colab-repeat-finder](https://github.com/broadinstitute/colab-repeat-finder)'s `perfect_repeat_finder.py`. It reports the motif if its length follows the rules in the table below, and if it isn't a rotation of a catalog motif (like AGA at an AAG locus) or a repeat of a shorter motif (like ATAT).
 
 For each catalog motif of length $L$, the allowed lengths are those within $L \pm T(L)$, plus the exact multiples $2L$,
 $3L$, … when $L \ge 2$:
@@ -117,7 +114,7 @@ For example, at a locus with MOTIFS=AAG, the allele `(AAG)6(AAGAGG)10(AAG)3` yie
 starts at the G before the first AAGAGG) with an LPS of 10.
 
 Each discovered motif gets one row per locus, and its value in each allele is its LPS, computed the same way as for a
-catalog motif. The 3-copy and 9 bp thresholds only decide which motifs get a row, so a sample's value can be 0, 1 or 2.
+catalog motif. The 3-copy and 9 bp thresholds only decide which motifs get a row, so in a multi-sample VCF, a sample's value can be 0, 1 or 2.
 
 ## Performance
 
