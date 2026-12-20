@@ -32,7 +32,8 @@ const SINGLE_THREAD_OUTPUT_FLUSH_BYTES: usize = 64 * 1024;
 /// single-sample or multi-sample). It outputs a table with one row per (locus, motif) pair and one column per sample,
 /// indicating how many repeats of that motif are present in the longest pure segment (LPS) on each haplotype in the
 /// given sample. Alternatively, you can provide a literal DNA sequence on the command line instead of the VCF path to
-/// see how the tool parses it, adding --motifs to see what it would report for a VCF allele with those catalog motifs.
+/// see how the tool parses it, adding --motifs to see what it would report for a VCF record with those catalog motifs
+/// whose only allele is that sequence.
 #[derive(Parser)]
 #[command(name = "strict-lps", version)]
 struct CommandLineArguments {

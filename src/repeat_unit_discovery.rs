@@ -1,20 +1,21 @@
-//! The search for repeat units in an allele (VCF mode), and for the repeat covering the most bases in a sequence
-//! (sequence mode).
+//! The search for repeat units in an allele (VCF mode, and sequence mode with --motifs), and for the repeat covering
+//! the most bases in a sequence (sequence mode without --motifs).
 //!
 //! A candidate is a maximal periodic segment: a stretch in which every base equals the base `k` positions later, that
 //! can't be extended by a base on either side, holding at least MINIMUM_NUMBER_OF_COPIES_FOR_DISCOVERY whole copies of
 //! a primitive unit of length `k` (one that isn't a repetition of a shorter string, as AAAA and ATAT are of A and AT)
 //! covering at least MINIMUM_NUMBER_OF_BASES_FOR_DISCOVERY bases. Its unit is the first `k` bases of the segment.
 //!
-//! In VCF mode, every candidate in the whole allele is reported, even when candidates overlap each other or copies of a
-//! catalog motif, as long as its unit length is allowed, its unit has only the bases A, C, G and T, and its unit isn't
-//! a rotation of a catalog motif. For each catalog motif length `L`, the allowed unit lengths are:
+//! In VCF mode and in sequence mode with --motifs, every candidate in the whole allele is reported, even when
+//! candidates overlap each other or copies of a catalog motif, as long as its unit length is allowed, its unit has only
+//! the bases A, C, G and T, and its unit isn't a rotation of a catalog motif. For each catalog motif length `L`, the
+//! allowed unit lengths are:
 //! - the tolerance window `L ± T(L)`: `±0` for `L <= 4`, `±1` for `5..=9`, `±2` for `10..=17`, and
 //!   `±min(20, max(3, (L + 5) / 10))` for `L >= 18`;
 //! - the exact integer multiples `2*L, 3*L, ...` when `L >= 2`.
 //!
-//! In sequence mode, every unit length is allowed, and the candidate covering the most bases is reported (ties go to
-//! the shorter unit, then to the leftmost start).
+//! In sequence mode without --motifs, every unit length is allowed, and the candidate covering the most bases is
+//! reported (ties go to the shorter unit, then to the leftmost start).
 
 use std::cmp::Reverse;
 

@@ -23,7 +23,7 @@ length is close to, or a multiple of, a catalog motif's length (see [below](#dis
 Use `--only-known-motifs` to turn this off.
 
 You can also give it a DNA sequence instead of a VCF to quickly see its longest repeat, or, with `--motifs`, what it
-would report for an allele with that sequence.
+would report for a VCF record whose only allele is that sequence.
 
 ## Installation
 
@@ -91,7 +91,7 @@ no repeat found
 ```
 
 With `--motifs`, it instead prints the LPS of each of those motifs, followed by the LPS of each motif discovered in the
-sequence, in the same order as the rows of a VCF record whose allele is that sequence. For example, for
+sequence, matching the rows of a VCF record whose only allele is that sequence. For example, for
 `(AAG)6(AAGAGG)10(AAG)3`:
 
 ```
