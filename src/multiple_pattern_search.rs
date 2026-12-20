@@ -163,34 +163,26 @@ impl MultiplePatternSearcher {
         self.pattern_lengths[pattern_index]
     }
 
-    /// Reports every occurrence of every pattern that lies entirely inside `sequence[range_start..range_end]`,
-    /// overlapping occurrences included. Occurrences come in increasing order of end position, so the occurrences
-    /// of any one pattern come in increasing order of start position.
+    /// Reports every occurrence of every pattern in `sequence`, overlapping occurrences included. Occurrences come in
+    /// increasing order of end position, so the occurrences of any one pattern come in increasing order of start
+    /// position.
     ///
     /// Args:
     ///     sequence: the sequence to search
-    ///     range_start: the first position to search
-    ///     range_end: one past the last position to search
     ///     record_occurrence: called with (pattern index, start position) for each occurrence
-    pub fn find_all_occurrences_in_range(
-        &self,
-        sequence: &[u8],
-        range_start: usize,
-        range_end: usize,
-        mut record_occurrence: impl FnMut(usize, usize),
-    ) {
-        if self.pattern_lengths.is_empty() || range_start >= range_end {
+    pub fn find_all_occurrences(&self, sequence: &[u8], mut record_occurrence: impl FnMut(usize, usize)) {
+        if self.pattern_lengths.is_empty() {
             return;
         }
         let mut state = 0usize;
         let stride_shift = self.stride_shift;
         let table = &self.next_state_table;
         let columns = &self.column_by_byte;
-        for (offset, &byte) in sequence[range_start..range_end].iter().enumerate() {
+        for (position, &byte) in sequence.iter().enumerate() {
             let entry = table[(state << stride_shift) + columns[byte as usize] as usize];
             state = (entry & STATE_INDEX_MASK) as usize;
             if (entry & HAS_MATCH_BIT) != 0 {
-                let end_position = range_start + offset + 1;
+                let end_position = position + 1;
                 let mut match_state = self.first_match_state_by_state[state];
                 while match_state != NO_STATE {
                     let pattern_index = self.pattern_index_by_state[match_state as usize] as usize;
@@ -207,14 +199,9 @@ mod tests {
     use super::*;
     use crate::longest_pure_segment::find_all_occurrence_start_positions;
 
-    fn find_occurrences_by_pattern(
-        searcher: &MultiplePatternSearcher,
-        sequence: &[u8],
-        range_start: usize,
-        range_end: usize,
-    ) -> Vec<Vec<usize>> {
+    fn find_occurrences_by_pattern(searcher: &MultiplePatternSearcher, sequence: &[u8]) -> Vec<Vec<usize>> {
         let mut start_positions_by_pattern = vec![Vec::new(); searcher.number_of_patterns()];
-        searcher.find_all_occurrences_in_range(sequence, range_start, range_end, |pattern_index, start_position| {
+        searcher.find_all_occurrences(sequence, |pattern_index, start_position| {
             start_positions_by_pattern[pattern_index].push(start_position)
         });
         start_positions_by_pattern
@@ -226,24 +213,21 @@ mod tests {
         let searcher = MultiplePatternSearcher::new(&patterns);
         let sequence = b"CATATATNA";
         assert_eq!(
-            find_occurrences_by_pattern(&searcher, sequence, 0, sequence.len()),
+            find_occurrences_by_pattern(&searcher, sequence),
             vec![vec![1, 3, 5, 8], vec![1, 3], vec![2, 4], vec![1], vec![]]
         );
     }
 
     #[test]
-    fn occurrences_must_lie_entirely_inside_the_range() {
-        let patterns = vec![b"CAG".to_vec(), b"G".to_vec()];
-        let searcher = MultiplePatternSearcher::new(&patterns);
-        let sequence = b"CAGCAGCAG";
-        assert_eq!(find_occurrences_by_pattern(&searcher, sequence, 1, 8), vec![vec![3], vec![2, 5]]);
-        assert_eq!(find_occurrences_by_pattern(&searcher, sequence, 4, 4), vec![Vec::<usize>::new(), Vec::new()]);
+    fn an_empty_sequence_has_no_occurrences() {
+        let searcher = MultiplePatternSearcher::new(&[b"CAG".to_vec(), b"G".to_vec()]);
+        assert_eq!(find_occurrences_by_pattern(&searcher, b""), vec![Vec::<usize>::new(), Vec::new()]);
     }
 
     #[test]
     fn no_patterns() {
         let searcher = MultiplePatternSearcher::new(&[]);
-        assert_eq!(find_occurrences_by_pattern(&searcher, b"ACGT", 0, 4), Vec::<Vec<usize>>::new());
+        assert_eq!(find_occurrences_by_pattern(&searcher, b"ACGT"), Vec::<Vec<usize>>::new());
     }
 
     #[test]
@@ -264,7 +248,7 @@ mod tests {
                     b"AACCTTN"[(state >> 33) as usize % 7]
                 })
                 .collect();
-            let start_positions_by_pattern = find_occurrences_by_pattern(&searcher, &sequence, 0, sequence.len());
+            let start_positions_by_pattern = find_occurrences_by_pattern(&searcher, &sequence);
             for (pattern, start_positions) in patterns.iter().zip(&start_positions_by_pattern) {
                 assert_eq!(start_positions, &find_all_occurrence_start_positions(&sequence, pattern));
             }

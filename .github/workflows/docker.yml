@@ -51,8 +51,10 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           make -C docker push update_sha
-          trgt_image=$(curl -sSf https://raw.githubusercontent.com/broadinstitute/str-analysis/main/docker_with_trgt/sha256_dockerhub.txt)
-          if echo "$trgt_image" | grep -qE '^weisburd/str-analysis-with-trgt@sha256:[0-9a-f]{64}$'; then
+          # A failed download only skips the str-analysis digest update, so this repo's own digest still gets committed
+          if ! trgt_image=$(curl -sSf https://raw.githubusercontent.com/broadinstitute/str-analysis/main/docker_with_trgt/sha256_dockerhub.txt); then
+            echo "::warning::Could not download str-analysis's docker_with_trgt/sha256_dockerhub.txt, so README.md keeps its previous digest for that image."
+          elif echo "$trgt_image" | grep -qE '^weisburd/str-analysis-with-trgt@sha256:[0-9a-f]{64}$'; then
             TRGT_IMAGE="$trgt_image" perl -pi -e 's|weisburd/str-analysis-with-trgt\@sha256:[0-9a-f]{64}|$ENV{TRGT_IMAGE}|' README.md
           else
             echo "::warning::str-analysis's docker_with_trgt/sha256_dockerhub.txt holds no valid digest (${trgt_image}), so README.md keeps its previous digest for that image."

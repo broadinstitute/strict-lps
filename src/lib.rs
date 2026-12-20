@@ -1,5 +1,6 @@
 //! strict-lps: the strict longest pure segment (LPS) of each motif in each allele of a TRGT VCF, plus repeat units
-//! discovered in the bases that no catalog motif copy covers, or the longest repeat in a single sequence.
+//! discovered in each allele that are near or a multiple of a catalog motif's length, or the longest repeat in a single
+//! sequence.
 
 pub mod cloud_storage_reading;
 pub mod longest_pure_segment;

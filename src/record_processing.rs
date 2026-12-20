@@ -1,18 +1,12 @@
 //! Computing the output rows of one VCF record: a row per catalog motif, then a row per discovered repeat unit.
 
-use std::collections::HashSet;
-
 use crate::longest_pure_segment::{
-    compute_longest_pure_segment_repeat_counts_in_unmarked_stretches_into, find_unmarked_stretches_into,
-    PreparedMotifSearcher, StreamingPhaseScratch,
+    compute_longest_pure_segment_repeat_counts_into, PreparedMotifSearcher, StreamingPhaseScratch,
 };
 use crate::multiple_pattern_search::MultiplePatternSearcher;
-use crate::repeat_unit_discovery::{
-    discover_repeat_units_in_single_stretch, minimum_stretch_length_for_catalog_motif_lengths, RepeatDiscoveryScratch,
-};
+use crate::repeat_unit_discovery::{discover_repeat_units_in_allele, is_rotation_of, RepeatDiscoveryScratch};
 use crate::vcf_reading::{
-    parse_trgt_vcf_record_borrowed, CompactSampleGenotypes, SampleGenotype, TrgtVcfRecord, VcfRecordParseScratch,
-    MISSING_ALLELE_INDEX,
+    parse_trgt_vcf_record_borrowed, CompactSampleGenotypes, VcfRecordParseScratch, MISSING_ALLELE_INDEX,
 };
 
 /// When a record has at most this many discovered units, running individual SIMD/streaming searchers is faster than
@@ -41,12 +35,6 @@ pub struct RecordProcessingScratch {
     uppercased_alleles_buffer: Vec<u8>,
     uppercased_catalog_motifs_buffer: Vec<u8>,
     uppercased_catalog_motif_ranges: Vec<(usize, usize)>,
-    catalog_motif_lengths: Vec<usize>,
-    is_marked_by_catalog_motif_copy: Vec<bool>,
-    temp_unmarked_stretches: Vec<(usize, usize)>,
-    /// Flat list of unmarked stretches for every carried allele, indexed by `unmarked_stretch_ranges_by_allele`.
-    all_unmarked_stretches: Vec<(usize, usize)>,
-    unmarked_stretch_ranges_by_allele: Vec<(usize, usize)>,
     /// Flat matrix: `catalog_repeat_counts[motif_index * number_of_alleles + allele_index]`.
     catalog_repeat_counts: Vec<u32>,
     /// Flat matrix: `discovered_repeat_counts[unit_index * number_of_alleles + allele_index]`.
@@ -75,31 +63,9 @@ pub fn format_header_line(sample_names: &[String]) -> String {
     header_line
 }
 
-/// Appends one sample's value: the values of its alleles in GT order joined by ",", with "." for a missing allele,
-/// like trgt-lps 0.11.0. So a diploid no-call (`./.`) gives ".,." and a haploid one (`.`) gives ".".
-///
-/// Args:
-///     output: the text to append to
-///     sample_genotype: the sample's genotype
-///     repeat_count_by_allele_index: the value of each allele of the record (REF first)
-pub fn append_sample_value(
-    output: &mut String,
-    sample_genotype: &SampleGenotype,
-    repeat_count_by_allele_index: &[u32],
-) {
-    let mut integer_buffer = itoa::Buffer::new();
-    for (position_in_genotype, allele_index) in sample_genotype.iter().enumerate() {
-        if position_in_genotype > 0 {
-            output.push(',');
-        }
-        match allele_index {
-            Some(allele_index) => output.push_str(integer_buffer.format(repeat_count_by_allele_index[*allele_index])),
-            None => output.push('.'),
-        }
-    }
-}
-
-/// Appends one output row using compact genotypes and `itoa` / pre-formatted per-allele counts.
+/// Appends one output row using compact genotypes and `itoa` / pre-formatted per-allele counts. Each sample's value is
+/// the values of its alleles in GT order joined by ",", with "." for a missing allele, like trgt-lps 0.11.0. So a
+/// diploid no-call (`./.`) gives ".,." and a haploid one (`.`) gives ".".
 fn append_output_row_compact(
     output: &mut Vec<u8>,
     tandem_repeat_id: &[u8],
@@ -210,26 +176,24 @@ fn append_output_row_compact(
     output.push(b'\n');
 }
 
-/// Core computation over already-parsed compact genotypes and allele references, appending output rows directly to
-/// `output`.
-#[allow(clippy::too_many_arguments)]
+/// Core computation over the compact genotypes and carried alleles already parsed into `scratch.parse_scratch` and the
+/// allele references, appending output rows directly to `output`.
 fn compute_output_rows_core<'a>(
     tandem_repeat_id: &'a str,
     catalog_motifs: &[&'a str],
     allele_refs: &[AlleleSliceRef<'a>],
-    is_allele_carried: &[bool],
-    genotypes: &CompactSampleGenotypes,
     only_known_motifs: bool,
     scratch: &mut RecordProcessingScratch,
     output: &mut Vec<u8>,
 ) {
+    let is_allele_carried = &scratch.parse_scratch.is_allele_carried;
+    let genotypes = &scratch.parse_scratch.sample_genotypes;
     let number_of_alleles = allele_refs.len();
     let number_of_catalog_motifs = catalog_motifs.len();
 
     // Build uppercase catalog motif bytes in a single contiguous buffer
     scratch.uppercased_catalog_motifs_buffer.clear();
     scratch.uppercased_catalog_motif_ranges.clear();
-    scratch.catalog_motif_lengths.clear();
     for &motif in catalog_motifs {
         let start = scratch.uppercased_catalog_motifs_buffer.len();
         for &byte in motif.as_bytes() {
@@ -237,25 +201,17 @@ fn compute_output_rows_core<'a>(
         }
         let end = scratch.uppercased_catalog_motifs_buffer.len();
         scratch.uppercased_catalog_motif_ranges.push((start, end));
-        scratch.catalog_motif_lengths.push(end - start);
     }
-    scratch.catalog_motif_lengths.sort_unstable();
-    scratch.catalog_motif_lengths.dedup();
-    let minimum_stretch_length_for_discovery =
-        minimum_stretch_length_for_catalog_motif_lengths(&scratch.catalog_motif_lengths);
-    let catalog_searchers: Vec<PreparedMotifSearcher<'_>> = scratch
+    let uppercased_catalog_motifs: Vec<&[u8]> = scratch
         .uppercased_catalog_motif_ranges
         .iter()
-        .map(|&(start, end)| PreparedMotifSearcher::new(&scratch.uppercased_catalog_motifs_buffer[start..end]))
+        .map(|&(start, end)| &scratch.uppercased_catalog_motifs_buffer[start..end])
         .collect();
+    let catalog_searchers: Vec<PreparedMotifSearcher<'_>> =
+        uppercased_catalog_motifs.iter().map(|&motif| PreparedMotifSearcher::new(motif)).collect();
 
     scratch.catalog_repeat_counts.clear();
     scratch.catalog_repeat_counts.resize(number_of_catalog_motifs * number_of_alleles, 0);
-    scratch.all_unmarked_stretches.clear();
-    scratch.unmarked_stretch_ranges_by_allele.clear();
-    if !only_known_motifs {
-        scratch.unmarked_stretch_ranges_by_allele.resize(number_of_alleles, (0, 0));
-    }
 
     let uppercased_alleles_buffer = &scratch.uppercased_alleles_buffer;
     let resolve_allele = |allele_index: usize| -> &[u8] {
@@ -265,8 +221,8 @@ fn compute_output_rows_core<'a>(
         }
     };
 
-    let mut discovered_units: HashSet<&[u8]> = HashSet::new();
-    let mut searched_unmarked_stretches: HashSet<&[u8]> = HashSet::new();
+    // Units discovered in any carried allele, in the order found, keeping only the first rotation of each
+    let mut discovered_units: Vec<&[u8]> = Vec::new();
 
     for (allele_index, &carried) in is_allele_carried.iter().enumerate() {
         if !carried {
@@ -277,72 +233,38 @@ fn compute_output_rows_core<'a>(
             continue;
         }
 
-        // Fast path: if the entire allele is an exact pure repeat of catalog motif 0 (the common case in TRGT VCFs),
-        // we know motif 0's strict LPS immediately and every base is covered, skipping marking and repeat discovery.
-        let mut all_bases_marked = false;
-        let mut first_motif_done = false;
-        if number_of_catalog_motifs > 0 {
-            if let Some(full_count) = catalog_searchers[0].exact_full_repeat_copy_count(allele_sequence) {
-                scratch.catalog_repeat_counts[allele_index] = full_count;
-                all_bases_marked = true;
-                first_motif_done = true;
-            }
+        // Fast path: if the entire allele is an exact pure repeat of a catalog motif (the common case in TRGT VCFs),
+        // its strict LPS is known immediately
+        let mut allele_is_a_pure_repeat_of_a_catalog_motif = false;
+        for (motif_index, searcher) in catalog_searchers.iter().enumerate() {
+            scratch.catalog_repeat_counts[motif_index * number_of_alleles + allele_index] =
+                match searcher.exact_full_repeat_copy_count(allele_sequence) {
+                    Some(full_count) => {
+                        allele_is_a_pure_repeat_of_a_catalog_motif = true;
+                        full_count
+                    }
+                    None => searcher.compute_lps(allele_sequence, &mut scratch.phase_scratch),
+                };
         }
 
-        if !only_known_motifs && !all_bases_marked {
-            scratch.is_marked_by_catalog_motif_copy.clear();
-            scratch.is_marked_by_catalog_motif_copy.resize(allele_sequence.len(), false);
-        }
-
-        let start_motif_index = usize::from(first_motif_done);
-        for (offset, searcher) in catalog_searchers[start_motif_index..].iter().enumerate() {
-            let motif_index = start_motif_index + offset;
-            if let Some(full_count) = searcher.exact_full_repeat_copy_count(allele_sequence) {
-                scratch.catalog_repeat_counts[motif_index * number_of_alleles + allele_index] = full_count;
-                all_bases_marked = true;
-                continue;
-            }
-            let mark_slice = if !only_known_motifs && !all_bases_marked {
-                Some(scratch.is_marked_by_catalog_motif_copy.as_mut_slice())
-            } else {
-                None
-            };
-            let repeat_count =
-                searcher.compute_lps_and_optionally_mark(allele_sequence, mark_slice, &mut scratch.phase_scratch);
-            scratch.catalog_repeat_counts[motif_index * number_of_alleles + allele_index] = repeat_count;
-            if repeat_count as usize * searcher.motif_len() == allele_sequence.len() {
-                all_bases_marked = true;
-            }
-        }
-
-        if only_known_motifs || all_bases_marked {
+        // An allele that is a pure repeat of the only catalog motif holds no unit to discover, since every run of an
+        // allowed length inside it is a repeat of a shorter unit or a rotation of that motif. With several catalog
+        // motifs, the lengths another motif allows can find runs inside it (like CCG x3 in (CCGCCGCCGTT)3 at a locus
+        // with MOTIFS=CAG,CCGCCGCCGTT).
+        if only_known_motifs || (allele_is_a_pure_repeat_of_a_catalog_motif && number_of_catalog_motifs == 1) {
             continue;
         }
 
-        find_unmarked_stretches_into(&scratch.is_marked_by_catalog_motif_copy, &mut scratch.temp_unmarked_stretches);
-        let stretches_start = scratch.all_unmarked_stretches.len();
-        scratch.all_unmarked_stretches.extend_from_slice(&scratch.temp_unmarked_stretches);
-        let stretches_end = scratch.all_unmarked_stretches.len();
-        scratch.unmarked_stretch_ranges_by_allele[allele_index] = (stretches_start, stretches_end);
-
-        for &(stretch_start, stretch_end) in &scratch.temp_unmarked_stretches {
-            if stretch_end - stretch_start < minimum_stretch_length_for_discovery {
-                continue;
-            }
-            let stretch_slice = &allele_sequence[stretch_start..stretch_end];
-            // Identical unmarked stretches across alleles in the same record yield the exact same set of units
-            if searched_unmarked_stretches.insert(stretch_slice) {
-                discover_repeat_units_in_single_stretch(
-                    stretch_slice,
-                    &scratch.catalog_motif_lengths,
-                    &mut scratch.discovery_scratch,
-                    |run| {
-                        discovered_units
-                            .insert(&stretch_slice[run.start_position..run.start_position + run.unit_length]);
-                    },
-                );
-            }
-        }
+        discover_repeat_units_in_allele(
+            allele_sequence,
+            &uppercased_catalog_motifs,
+            &mut scratch.discovery_scratch,
+            |unit| {
+                if !discovered_units.iter().any(|&found_unit| is_rotation_of(unit, found_unit)) {
+                    discovered_units.push(unit);
+                }
+            },
+        );
     }
 
     // Write catalog motif rows
@@ -361,64 +283,36 @@ fn compute_output_rows_core<'a>(
     if only_known_motifs || discovered_units.is_empty() {
         return;
     }
+    discovered_units.sort_unstable_by(|unit1, unit2| unit1.len().cmp(&unit2.len()).then_with(|| unit1.cmp(unit2)));
 
-    // Since every copy of a catalog motif is marked before the search, the search can't currently find a unit equal
-    // to one; this filter keeps that rule explicit.
-    let mut discovered_units_to_report: Vec<&[u8]> = discovered_units
-        .into_iter()
-        .filter(|&unit| {
-            !scratch
-                .uppercased_catalog_motif_ranges
-                .iter()
-                .any(|&(start, end)| &scratch.uppercased_catalog_motifs_buffer[start..end] == unit)
-        })
-        .collect();
-    if discovered_units_to_report.is_empty() {
-        return;
-    }
-    discovered_units_to_report
-        .sort_unstable_by(|unit1, unit2| unit1.len().cmp(&unit2.len()).then_with(|| unit1.cmp(unit2)));
-
-    let number_of_discovered_units = discovered_units_to_report.len();
+    let number_of_discovered_units = discovered_units.len();
     scratch.discovered_repeat_counts.clear();
     scratch.discovered_repeat_counts.resize(number_of_discovered_units * number_of_alleles, 0);
 
     if number_of_discovered_units <= MAXIMUM_DISCOVERED_UNITS_FOR_SINGLE_PATTERN_SEARCH {
         // Skip building an Aho-Corasick DFA when only 1-3 units were discovered
         let unit_searchers: Vec<PreparedMotifSearcher<'_>> =
-            discovered_units_to_report.iter().map(|&unit| PreparedMotifSearcher::new(unit)).collect();
+            discovered_units.iter().map(|&unit| PreparedMotifSearcher::new(unit)).collect();
         for (allele_index, &carried) in is_allele_carried.iter().enumerate() {
             if !carried {
                 continue;
             }
-            let (stretches_start, stretches_end) = scratch.unmarked_stretch_ranges_by_allele[allele_index];
-            if stretches_start == stretches_end {
-                continue;
-            }
             let allele_sequence = resolve_allele(allele_index);
-            let unmarked_stretches = &scratch.all_unmarked_stretches[stretches_start..stretches_end];
             for (unit_index, searcher) in unit_searchers.iter().enumerate() {
-                scratch.discovered_repeat_counts[unit_index * number_of_alleles + allele_index] = searcher
-                    .compute_lps_in_unmarked_stretches(allele_sequence, unmarked_stretches, &mut scratch.phase_scratch);
+                scratch.discovered_repeat_counts[unit_index * number_of_alleles + allele_index] =
+                    searcher.compute_lps(allele_sequence, &mut scratch.phase_scratch);
             }
         }
     } else {
-        let unit_searcher = MultiplePatternSearcher::from_slices(&discovered_units_to_report);
+        let unit_searcher = MultiplePatternSearcher::from_slices(&discovered_units);
         scratch.temp_unit_counts.resize(number_of_discovered_units, 0);
         for (allele_index, &carried) in is_allele_carried.iter().enumerate() {
             if !carried {
                 continue;
             }
-            let (stretches_start, stretches_end) = scratch.unmarked_stretch_ranges_by_allele[allele_index];
-            if stretches_start == stretches_end {
-                continue;
-            }
-            let allele_sequence = resolve_allele(allele_index);
-            let unmarked_stretches = &scratch.all_unmarked_stretches[stretches_start..stretches_end];
-            compute_longest_pure_segment_repeat_counts_in_unmarked_stretches_into(
-                allele_sequence,
+            compute_longest_pure_segment_repeat_counts_into(
+                resolve_allele(allele_index),
                 &unit_searcher,
-                unmarked_stretches,
                 &mut scratch.phase_scratch,
                 &mut scratch.temp_unit_counts,
             );
@@ -428,7 +322,7 @@ fn compute_output_rows_core<'a>(
         }
     }
 
-    for (unit_index, &unit) in discovered_units_to_report.iter().enumerate() {
+    for (unit_index, &unit) in discovered_units.iter().enumerate() {
         let row_start = unit_index * number_of_alleles;
         append_output_row_compact(
             output,
@@ -442,6 +336,28 @@ fn compute_output_rows_core<'a>(
 }
 
 /// Parses one VCF record line and appends its output rows directly into `output`, reusing `scratch` across records.
+///
+/// A record in which no sample has a called allele gets no rows, like in trgt-lps 0.11.0. Otherwise, for each allele
+/// that some sample carries:
+/// 1. the strict LPS of each catalog motif (INFO/MOTIFS);
+/// 2. unless `only_known_motifs` is set, the search for repeat units, which reports every run of a unit whose length
+///    is allowed for the catalog motif lengths and which isn't a rotation of a catalog motif (see the
+///    repeat_unit_discovery module).
+///
+/// The rows are one per catalog motif in INFO/MOTIFS order, then, unless `only_known_motifs` is set, one per
+/// discovered unit (the union over all carried alleles, keeping only the first rotation found of each unit, with
+/// alleles searched in allele order), sorted by unit length and then by the unit itself. A discovered unit's value in
+/// an allele is its strict LPS, like a catalog motif's.
+///
+/// Args:
+///     line: the record line, without its line ending
+///     number_of_samples: the number of samples in the `#CHROM` header line
+///     only_known_motifs: write only the catalog motif rows and skip the search
+///     scratch: reusable buffers
+///     output: the rows are appended here, each ending with a newline
+///
+/// Returns:
+///     an error message if the line isn't a valid record
 pub fn parse_and_compute_output_rows_into(
     line: &str,
     number_of_samples: usize,
@@ -479,120 +395,74 @@ pub fn parse_and_compute_output_rows_into(
         }
     }
 
-    // Split scratch borrows cleanly by taking `parse_scratch` out momentarily (no heap allocation: just ptr moves)
-    let parse_scratch = std::mem::take(&mut scratch.parse_scratch);
-    compute_output_rows_core(
-        tandem_repeat_id,
-        &catalog_motifs,
-        &allele_refs,
-        &parse_scratch.is_allele_carried,
-        &parse_scratch.sample_genotypes,
-        only_known_motifs,
-        scratch,
-        output,
-    );
-    scratch.parse_scratch = parse_scratch;
+    compute_output_rows_core(tandem_repeat_id, &catalog_motifs, &allele_refs, only_known_motifs, scratch, output);
     Ok(())
-}
-
-/// Computes the output rows of one record.
-///
-/// A record in which no sample has a called allele gets no rows, like in trgt-lps 0.11.0. Otherwise, for each allele
-/// that some sample carries:
-/// 1. the strict LPS of each catalog motif (INFO/MOTIFS);
-/// 2. unless `only_known_motifs` is set, the marking of every base covered by a copy of any catalog motif, and
-///    the two-stage greedy search for repeat units in the unmarked bases (stage 1: lengths within each catalog motif's
-///    length tolerance window; stage 2: exact multiples of catalog motif lengths >= 2 on remaining unmarked bases).
-///
-/// The rows are one per catalog motif in INFO/MOTIFS order, then, unless `only_known_motifs` is set, one per
-/// discovered unit (the union over all carried alleles, leaving out units equal to a catalog motif), sorted by unit
-/// length and then by the unit itself. A discovered unit's value in an allele is its strict LPS counting only copies
-/// that lie entirely in bases no catalog motif copy covers.
-///
-/// Args:
-///     record: the parsed record
-///     only_known_motifs: write only the catalog motif rows and skip the marking and the search
-///
-/// Returns:
-///     the rows, each ending with a newline, or an empty string if no sample has a called allele
-pub fn compute_output_rows_for_record(record: &TrgtVcfRecord, only_known_motifs: bool) -> String {
-    let mut is_allele_carried = vec![false; record.allele_sequences.len()];
-    let mut genotypes = CompactSampleGenotypes {
-        allele_indices: Vec::with_capacity(record.sample_genotypes.len() * 2),
-        ploidies: Vec::with_capacity(record.sample_genotypes.len()),
-        all_diploid: true,
-    };
-    let mut any_allele_carried = false;
-    for sample_genotype in &record.sample_genotypes {
-        let ploidy = sample_genotype.len() as u32;
-        if ploidy != 2 {
-            genotypes.all_diploid = false;
-        }
-        genotypes.ploidies.push(ploidy);
-        for &allele in sample_genotype {
-            match allele {
-                Some(allele_index) => {
-                    is_allele_carried[allele_index] = true;
-                    any_allele_carried = true;
-                    genotypes.allele_indices.push(allele_index as u32);
-                }
-                None => genotypes.allele_indices.push(MISSING_ALLELE_INDEX),
-            }
-        }
-    }
-    if !any_allele_carried {
-        return String::new();
-    }
-
-    let catalog_motifs: Vec<&str> = record.catalog_motifs.iter().map(String::as_str).collect();
-    let allele_refs: Vec<AlleleSliceRef<'_>> =
-        record.allele_sequences.iter().map(|seq| AlleleSliceRef::Borrowed(seq.as_slice())).collect();
-    let mut scratch = RecordProcessingScratch::default();
-    let mut output = Vec::new();
-    compute_output_rows_core(
-        &record.tandem_repeat_id,
-        &catalog_motifs,
-        &allele_refs,
-        &is_allele_carried,
-        &genotypes,
-        only_known_motifs,
-        &mut scratch,
-        &mut output,
-    );
-    // `tandem_repeat_id`, `catalog_motifs`, and ASCII digits/delimiters are valid UTF-8; discovered units come from
-    // `record.allele_sequences`, so fall back to lossy conversion only if a direct caller passed non-UTF-8 allele bytes.
-    match String::from_utf8(output) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vcf_reading::parse_trgt_vcf_record;
 
-    fn format_sample_value(sample_genotype: &SampleGenotype, repeat_count_by_allele_index: &[u32]) -> String {
-        let mut output = String::new();
-        append_sample_value(&mut output, sample_genotype, repeat_count_by_allele_index);
-        output
+    /// Returns the output rows of one record line, computed by [`parse_and_compute_output_rows_into`].
+    fn compute_rows(line: &str, number_of_samples: usize, only_known_motifs: bool) -> String {
+        let mut output = Vec::new();
+        parse_and_compute_output_rows_into(
+            line,
+            number_of_samples,
+            only_known_motifs,
+            &mut RecordProcessingScratch::default(),
+            &mut output,
+        )
+        .unwrap();
+        String::from_utf8(output).unwrap()
+    }
+
+    /// Returns the sample values of one output row with the given genotypes (allele indices in GT order, None for a
+    /// missing allele), formatted by [`append_output_row_compact`].
+    fn format_sample_values(sample_genotypes: &[&[Option<u32>]], repeat_count_by_allele_index: &[u32]) -> String {
+        let mut genotypes = CompactSampleGenotypes::default();
+        genotypes.clear();
+        for sample_genotype in sample_genotypes {
+            genotypes.ploidies.push(sample_genotype.len() as u32);
+            genotypes.all_diploid &= sample_genotype.len() == 2;
+            genotypes
+                .allele_indices
+                .extend(sample_genotype.iter().map(|allele_index| allele_index.unwrap_or(MISSING_ALLELE_INDEX)));
+        }
+        let mut output = Vec::new();
+        append_output_row_compact(&mut output, b"x", b"m", &genotypes, repeat_count_by_allele_index, &mut Vec::new());
+        String::from_utf8(output).unwrap().strip_prefix("x\tm\t").unwrap().strip_suffix('\n').unwrap().to_string()
     }
 
     #[test]
     fn sample_values_follow_the_genotype_order() {
         let repeat_count_by_allele_index = [13, 16, 3];
-        assert_eq!(format_sample_value(&vec![Some(0), Some(1)], &repeat_count_by_allele_index), "13,16");
-        assert_eq!(format_sample_value(&vec![Some(1), Some(0)], &repeat_count_by_allele_index), "16,13");
-        assert_eq!(format_sample_value(&vec![Some(2), None], &repeat_count_by_allele_index), "3,.");
-        assert_eq!(format_sample_value(&vec![None, Some(2)], &repeat_count_by_allele_index), ".,3");
-        assert_eq!(format_sample_value(&vec![Some(1)], &repeat_count_by_allele_index), "16");
+        // One sample at a time, and the same samples together (more than 4 samples use pre-formatted counts)
+        let sample_genotypes: [&[Option<u32>]; 5] =
+            [&[Some(0), Some(1)], &[Some(1), Some(0)], &[Some(2), None], &[None, Some(2)], &[Some(1)]];
+        let expected_sample_values = ["13,16", "16,13", "3,.", ".,3", "16"];
+        for (sample_genotype, expected_sample_value) in sample_genotypes.iter().zip(expected_sample_values) {
+            assert_eq!(format_sample_values(&[sample_genotype], &repeat_count_by_allele_index), expected_sample_value);
+        }
+        assert_eq!(
+            format_sample_values(&sample_genotypes, &repeat_count_by_allele_index),
+            expected_sample_values.join("\t")
+        );
+        assert_eq!(
+            format_sample_values(&sample_genotypes[..4].repeat(2), &repeat_count_by_allele_index),
+            expected_sample_values[..4].repeat(2).join("\t")
+        );
     }
 
     #[test]
     fn a_no_call_gives_one_dot_per_allele() {
-        assert_eq!(format_sample_value(&vec![None, None], &[13, 16]), ".,.");
-        assert_eq!(format_sample_value(&vec![None], &[13, 16]), ".");
-        assert_eq!(format_sample_value(&vec![None, None, None], &[13, 16]), ".,.,.");
+        assert_eq!(format_sample_values(&[&[None, None]], &[13, 16]), ".,.");
+        assert_eq!(format_sample_values(&[&[None]], &[13, 16]), ".");
+        assert_eq!(format_sample_values(&[&[None, None, None]], &[13, 16]), ".,.,.");
+        assert_eq!(
+            format_sample_values(&[&[None, None], &[None], &[None, None, None], &[Some(1)], &[None, None]], &[13, 16]),
+            ".,.\t.\t.,.,.\t16\t.,."
+        );
     }
 
     #[test]
@@ -604,8 +474,8 @@ mod tests {
     #[test]
     fn catalog_rows_come_in_motifs_order_and_discovered_rows_are_sorted_by_length_then_string() {
         // REF: CAG x4 then CAACCG x3 (6bp multiple of 3bp, 18 bases) then T then TTC x3 (3bp, 9 bases) then A then
-        // CCG x4 (3bp, 12 bases). ALT: CAG x6. Stage 1 discovers CCG and TTC (3bp); stage 2 discovers CAACCG (6bp).
-        // Rows are sorted by length then alphabetically: CCG, TTC, CAACCG.
+        // CCG x4 (3bp, 12 bases). ALT: CAG x6. CCG, TTC and the 6bp run are discovered; the 6bp run starts at the G of
+        // the last CAG, so it is reported as GCAACC. Rows are sorted by length then alphabetically: CCG, TTC, GCAACC.
         let reference_allele =
             format!("T{}{}T{}A{}", "CAG".repeat(4), "CAACCG".repeat(3), "TTC".repeat(3), "CCG".repeat(4));
         let alternate_allele = format!("T{}", "CAG".repeat(6));
@@ -613,55 +483,46 @@ mod tests {
             "chr1\t100\t.\t{}\t{}\t.\t.\tTRID=locus1;MOTIFS=CAG,TTTTTTTTTT\tGT\t0/1\t1\t.",
             reference_allele, alternate_allele
         );
-        let record = parse_trgt_vcf_record(&line, 3).unwrap();
         assert_eq!(
-            compute_output_rows_for_record(&record, false),
+            compute_rows(&line, 3, false),
             "locus1\tCAG\t4,6\t6\t.\n\
              locus1\tTTTTTTTTTT\t0,0\t0\t.\n\
              locus1\tCCG\t4,0\t0\t.\n\
              locus1\tTTC\t3,0\t0\t.\n\
-             locus1\tCAACCG\t3,0\t0\t.\n"
+             locus1\tGCAACC\t3,0\t0\t.\n"
         );
-        assert_eq!(
-            compute_output_rows_for_record(&record, true),
-            "locus1\tCAG\t4,6\t6\t.\nlocus1\tTTTTTTTTTT\t0,0\t0\t.\n"
-        );
+        assert_eq!(compute_rows(&line, 3, true), "locus1\tCAG\t4,6\t6\t.\nlocus1\tTTTTTTTTTT\t0,0\t0\t.\n");
     }
 
     #[test]
     fn a_unit_equal_to_a_catalog_motif_in_any_case_gets_no_discovered_row() {
-        // The allele is GGCC x3 + GG + CCCTT x3. With only CCCTT (5bp -> allows 4..=6bp) in the catalog, the first
-        // 14 bases (GGCCGGCCGGCCGG) are unmarked, so GGCC is discovered with value 3 (the 4th GGCC uses the CC at
-        // the start of the first CCCTT copy, which is marked).
+        // The allele is GGCC x3 + GG + CCCTT x3. With only CCCTT (5bp -> allows 4..=6bp) in the catalog, GGCC is
+        // discovered with value 4 (the 4th GGCC uses the CC at the start of the first CCCTT copy).
         let allele = format!("A{}GG{}", "GGCC".repeat(3), "CCCTT".repeat(3));
         let line = format!("chr1\t100\t.\t{}\t.\t.\t.\tTRID=x;MOTIFS=CCCTT\tGT\t0", allele);
-        let record = parse_trgt_vcf_record(&line, 1).unwrap();
-        assert_eq!(compute_output_rows_for_record(&record, false), "x\tCCCTT\t3\nx\tGGCC\t3\n");
-        // With the catalog motif ggcc (compared in uppercase), every GGCC is marked, and ggcc gets only its catalog
-        // row, with the strict count 4 that includes the CC of the first CCCTT copy.
+        assert_eq!(compute_rows(&line, 1, false), "x\tCCCTT\t3\nx\tGGCC\t4\n");
+        // With the catalog motif ggcc (compared in uppercase), ggcc gets only its catalog row, with the same count 4.
         let line_where_ggcc_is_a_catalog_motif =
             format!("chr1\t100\t.\t{}\t.\t.\t.\tTRID=x;MOTIFS=CCCTT,ggcc\tGT\t0", allele);
-        let record = parse_trgt_vcf_record(&line_where_ggcc_is_a_catalog_motif, 1).unwrap();
-        assert_eq!(compute_output_rows_for_record(&record, false), "x\tCCCTT\t3\nx\tggcc\t4\n");
+        assert_eq!(compute_rows(&line_where_ggcc_is_a_catalog_motif, 1, false), "x\tCCCTT\t3\nx\tggcc\t4\n");
     }
 
     #[test]
-    fn discovered_unit_values_count_only_bases_outside_catalog_motif_copies() {
+    fn discovered_unit_values_count_copies_that_overlap_catalog_motif_copies() {
         // At a CCCTT (5bp -> allows 4..=6bp) locus, GGCC x3 + GG interrupts the CCCTT copies. The next copy starts
-        // with CC, so GGCC runs 4 copies in the sequence, but the discovered unit GGCC's value is 3 because the CC
-        // inside the CCCTT copy is marked.
+        // with CC, so GGCC runs 4 copies in the sequence, and its value is 4 even though the 4th copy's CC is part of
+        // a CCCTT copy.
         let reference_allele = format!("A{}{}GG{}", "CCCTT".repeat(5), "GGCC".repeat(3), "CCCTT".repeat(5));
         let alternate_allele = format!("A{}", "CCCTT".repeat(10));
         let line =
             format!("chr1\t100\t.\t{}\t{}\t.\t.\tTRID=x;MOTIFS=CCCTT\tGT\t0/1", reference_allele, alternate_allele);
-        let record = parse_trgt_vcf_record(&line, 1).unwrap();
-        assert_eq!(compute_output_rows_for_record(&record, false), "x\tCCCTT\t5,10\nx\tGGCC\t3,0\n");
+        assert_eq!(compute_rows(&line, 1, false), "x\tCCCTT\t5,10\nx\tGGCC\t4,0\n");
     }
 
     #[test]
     fn discovered_unit_values_can_be_below_the_discovery_thresholds_in_other_alleles() {
-        // CCG x4 (3bp, allowed for MOTIFS=CAG) is discovered in the REF allele; the ALT allele has CCG x2 and the
-        // second sample's allele has none.
+        // CCG x4 (3bp, allowed for MOTIFS=CAG) is discovered in the REF allele as GCC x4, since its run starts at the
+        // G of the last CAG; the ALT allele has GCC x2 and the second sample's allele has none.
         let line = format!(
             "chr1\t100\t.\tA{}{}\tA{}CCGCCGAA,A{}\t.\t.\tTRID=x;MOTIFS=CAG\tGT\t0/1\t2",
             "CAG".repeat(3),
@@ -669,8 +530,7 @@ mod tests {
             "CAG".repeat(3),
             "CAG".repeat(3)
         );
-        let record = parse_trgt_vcf_record(&line, 2).unwrap();
-        assert_eq!(compute_output_rows_for_record(&record, false), "x\tCAG\t3,3\t3\nx\tCCG\t4,2\t0\n");
+        assert_eq!(compute_rows(&line, 2, false), "x\tCAG\t3,3\t3\nx\tGCC\t4,2\t0\n");
     }
 
     #[test]
@@ -681,23 +541,20 @@ mod tests {
             "CAG".repeat(3),
             "CAG".repeat(2)
         );
-        let record = parse_trgt_vcf_record(&line, 3).unwrap();
-        assert_eq!(compute_output_rows_for_record(&record, false), "");
-        assert_eq!(compute_output_rows_for_record(&record, true), "");
+        assert_eq!(compute_rows(&line, 3, false), "");
+        assert_eq!(compute_rows(&line, 3, true), "");
 
         // A record of a VCF without samples gets no rows either
         let line_without_samples = format!("chr1\t100\t.\tT{}\t.\t.\t.\tTRID=x;MOTIFS=CAG", "CAG".repeat(3));
-        let record = parse_trgt_vcf_record(&line_without_samples, 0).unwrap();
-        assert_eq!(compute_output_rows_for_record(&record, false), "");
-        assert_eq!(compute_output_rows_for_record(&record, true), "");
+        assert_eq!(compute_rows(&line_without_samples, 0, false), "");
+        assert_eq!(compute_rows(&line_without_samples, 0, true), "");
     }
 
     #[test]
     fn one_called_allele_in_one_sample_is_enough_for_a_record_to_get_rows() {
         let line = format!("chr1\t100\t.\tT{}\t.\t.\t.\tTRID=x;MOTIFS=CAG\tGT\t./.\t.\t./0", "CAG".repeat(3));
-        let record = parse_trgt_vcf_record(&line, 3).unwrap();
-        assert_eq!(compute_output_rows_for_record(&record, false), "x\tCAG\t.,.\t.\t.,3\n");
-        assert_eq!(compute_output_rows_for_record(&record, true), "x\tCAG\t.,.\t.\t.,3\n");
+        assert_eq!(compute_rows(&line, 3, false), "x\tCAG\t.,.\t.\t.,3\n");
+        assert_eq!(compute_rows(&line, 3, true), "x\tCAG\t.,.\t.\t.,3\n");
     }
 
     #[test]
@@ -709,14 +566,13 @@ mod tests {
             "CCG".repeat(4),
             "CAG".repeat(4)
         );
-        let record = parse_trgt_vcf_record(&line, 1).unwrap();
-        assert_eq!(compute_output_rows_for_record(&record, false), "x\tCAG\t4,4\n");
+        assert_eq!(compute_rows(&line, 1, false), "x\tCAG\t4,4\n");
     }
 
     #[test]
-    fn motif_length_restriction_filters_disallowed_lengths_and_allows_stage2_multiples() {
-        // At a CAG (3bp) locus: A x10 (1bp) and GT x6 (2bp) and ACGT x3 (4bp) are ignored, while CCG x3 (3bp, stage 1)
-        // and CAACCG x3 (6bp multiple, stage 2) are discovered.
+    fn motif_length_restriction_filters_disallowed_lengths_and_allows_multiples() {
+        // At a CAG (3bp) locus: A x10 (1bp) and GT x6 (2bp) and ACGT x3 (4bp) are ignored, while CCG x3 (3bp) and the
+        // 6bp run are discovered. The 6bp run starts at the last CCG, so it is reported as CCGCAA x3.
         let ref_allele = format!(
             "T{}{}{}{}{}{}",
             "CAG".repeat(3),
@@ -727,13 +583,77 @@ mod tests {
             "CAACCG".repeat(3),
         );
         let line = format!("chr1\t100\t.\t{}\t.\t.\t.\tTRID=x;MOTIFS=CAG\tGT\t0", ref_allele);
-        let record = parse_trgt_vcf_record(&line, 1).unwrap();
-        assert_eq!(compute_output_rows_for_record(&record, false), "x\tCAG\t3\nx\tCCG\t3\nx\tCAACCG\t3\n");
+        assert_eq!(compute_rows(&line, 1, false), "x\tCAG\t3\nx\tCCG\t3\nx\tCCGCAA\t3\n");
     }
 
     #[test]
-    fn borrowed_fast_path_matches_owned_record_path_for_many_samples_and_lowercase_alleles() {
-        // Exercises pre-formatted allele counts (>4 samples), mixed diploid/haploid, lowercase alleles, and >=4 units
+    fn a_unit_interleaving_catalog_motif_copies_with_other_sequence_is_discovered() {
+        // REF: (AAG)6 (AAGAGG)10 (AAG)3. The 6bp run has 10 copies, starting at the G before the first AAGAGG (so in
+        // the rotation GAAGAG). ALT: (AAGAGG)4 inside AAG copies. The second sample's allele is pure AAG.
+        let reference_allele = format!("T{}{}{}", "AAG".repeat(6), "AAGAGG".repeat(10), "AAG".repeat(3));
+        let alternate_allele = format!("T{}{}{}", "AAG".repeat(2), "AAGAGG".repeat(4), "AAG".repeat(2));
+        let line = format!(
+            "chr1\t100\t.\t{}\t{},T{}\t.\t.\tTRID=x;MOTIFS=AAG\tGT\t0/1\t2",
+            reference_allele,
+            alternate_allele,
+            "AAG".repeat(5)
+        );
+        assert_eq!(compute_rows(&line, 2, false), "x\tAAG\t7,3\t5\nx\tGAAGAG\t10,4\t0\n");
+        assert_eq!(compute_rows(&line, 2, true), "x\tAAG\t7,3\t5\n");
+    }
+
+    #[test]
+    fn overlapping_runs_of_different_allowed_lengths_are_all_reported() {
+        // At a GGT locus, both the three CAA x3 runs and the CAACAACAACCG x3 run that contains them are reported
+        let line = format!("chr1\t100\t.\tT{}\t.\t.\t.\tTRID=x;MOTIFS=GGT\tGT\t0", "CAACAACAACCG".repeat(3));
+        assert_eq!(compute_rows(&line, 1, false), "x\tGGT\t0\nx\tCAA\t3\nx\tCAACAACAACCG\t3\n");
+    }
+
+    #[test]
+    fn discovered_units_get_one_row_per_repeat_in_the_first_rotation_found() {
+        // REF: (AAG)2 (AAGAGG)5, where the run starts at the G before the first AAGAGG, giving GAAGAG x5. ALT:
+        // (AGGAAG)5, where the run gives AGGAAG x5, a rotation of GAAGAG. Only the REF allele's rotation, found first,
+        // gets a row, and ALT has 4 whole GAAGAG copies.
+        let line = format!(
+            "chr1\t100\t.\tT{}{}\tT{}\t.\t.\tTRID=x;MOTIFS=AAG\tGT\t0/1",
+            "AAG".repeat(2),
+            "AAGAGG".repeat(5),
+            "AGGAAG".repeat(5)
+        );
+        assert_eq!(compute_rows(&line, 1, false), "x\tAAG\t3,1\nx\tGAAGAG\t5,4\n");
+    }
+
+    #[test]
+    fn a_run_of_a_motif_one_base_longer_than_the_catalog_motif_is_discovered() {
+        // At a CCCTT (5bp -> allows 4..=6bp) locus, (CCCCTT)6 contains a CCCTT copy in each of its copies. Its run
+        // starts at the CCCTT before the first CCCCTT, so it is reported as CCCTTC x7.
+        let allele = format!("T{}{}{}", "CCCTT".repeat(5), "CCCCTT".repeat(6), "CCCTT".repeat(3));
+        let line = format!("chr1\t100\t.\t{}\t.\t.\t.\tTRID=x;MOTIFS=CCCTT\tGT\t0", allele);
+        assert_eq!(compute_rows(&line, 1, false), "x\tCCCTT\t5\nx\tCCCTTC\t7\n");
+    }
+
+    #[test]
+    fn an_allele_that_is_a_pure_repeat_of_one_of_several_catalog_motifs_is_still_searched() {
+        // The allele is exactly (CCGCCGCCGTT)3, a pure repeat of the second catalog motif, but CAG allows 3bp units,
+        // so CCG x3 is discovered
+        let line = format!("chr1\t100\t.\tA{}\t.\t.\t.\tTRID=x;MOTIFS=CAG,CCGCCGCCGTT\tGT\t0", "CCGCCGCCGTT".repeat(3));
+        assert_eq!(compute_rows(&line, 1, false), "x\tCAG\t0\nx\tCCGCCGCCGTT\t3\nx\tCCG\t3\n");
+    }
+
+    #[test]
+    fn a_discovered_unit_that_is_a_rotation_of_a_catalog_motif_gets_only_its_catalog_row() {
+        // The search finds GAAGAG x5 (starting at the G before the first AAGAGG), a rotation of the catalog motif
+        // AAGAGG
+        let allele = format!("T{}{}", "AAG".repeat(2), "AAGAGG".repeat(5));
+        let line = format!("chr1\t100\t.\t{}\t.\t.\t.\tTRID=x;MOTIFS=AAG,AAGAGG\tGT\t0", allele);
+        assert_eq!(compute_rows(&line, 1, false), "x\tAAG\t3\nx\tAAGAGG\t5\n");
+    }
+
+    #[test]
+    fn many_samples_with_lowercase_alleles_and_four_discovered_units_in_all_diploid_and_mixed_ploidy_records() {
+        // Exercises pre-formatted allele counts (>4 samples), lowercase alleles and >3 discovered units (searched all
+        // at once). REF: CAG x3, then CCG x4, TTG x4 and AAC x4 (discovered as GCC x4 and GTT x4, since those runs
+        // start at the G before them), then CAACCG x3. ALT: CAG x5, with none of the discovered units.
         let ref_allele = format!(
             "t{}{}{}{}{}",
             "cag".repeat(3),
@@ -743,16 +663,30 @@ mod tests {
             "caaccg".repeat(3)
         );
         let alt_allele = format!("T{}", "CAG".repeat(5));
-        let line = format!(
+        let line_where_every_sample_is_diploid = format!(
             "chr1\t100\t.\t{}\t{}\t.\t.\tTRID=locus_big;MOTIFS=CAG\tGT\t0/1\t1/1\t0/0\t./.\t0|1\t1/.",
             ref_allele, alt_allele
         );
-        let record = parse_trgt_vcf_record(&line, 6).unwrap();
-        let expected = compute_output_rows_for_record(&record, false);
-        assert!(expected.lines().count() == 5, "expected 1 catalog + 4 discovered rows, got:\n{}", expected);
-        let mut scratch = RecordProcessingScratch::default();
-        let mut actual = Vec::new();
-        parse_and_compute_output_rows_into(&line, 6, false, &mut scratch, &mut actual).unwrap();
-        assert_eq!(String::from_utf8(actual).unwrap(), expected);
+        assert_eq!(
+            compute_rows(&line_where_every_sample_is_diploid, 6, false),
+            "locus_big\tCAG\t3,5\t5,5\t3,3\t.,.\t3,5\t5,.\n\
+             locus_big\tAAC\t4,0\t0,0\t4,4\t.,.\t4,0\t0,.\n\
+             locus_big\tGCC\t4,0\t0,0\t4,4\t.,.\t4,0\t0,.\n\
+             locus_big\tGTT\t4,0\t0,0\t4,4\t.,.\t4,0\t0,.\n\
+             locus_big\tCAACCG\t3,0\t0,0\t3,3\t.,.\t3,0\t0,.\n"
+        );
+        // The second and fourth samples are a haploid call and a haploid no-call
+        let line_with_haploid_samples = format!(
+            "chr1\t100\t.\t{}\t{}\t.\t.\tTRID=locus_big;MOTIFS=CAG\tGT\t0/1\t1\t0/0\t.\t0|1\t1/.",
+            ref_allele, alt_allele
+        );
+        assert_eq!(
+            compute_rows(&line_with_haploid_samples, 6, false),
+            "locus_big\tCAG\t3,5\t5\t3,3\t.\t3,5\t5,.\n\
+             locus_big\tAAC\t4,0\t0\t4,4\t.\t4,0\t0,.\n\
+             locus_big\tGCC\t4,0\t0\t4,4\t.\t4,0\t0,.\n\
+             locus_big\tGTT\t4,0\t0\t4,4\t.\t4,0\t0,.\n\
+             locus_big\tCAACCG\t3,0\t0\t3,3\t.\t3,0\t0,.\n"
+        );
     }
 }

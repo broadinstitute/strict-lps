@@ -28,9 +28,9 @@ const SINGLE_THREAD_OUTPUT_FLUSH_BYTES: usize = 64 * 1024;
 
 /// Computes the strict longest pure segment (LPS) of each motif in each allele of a TRGT VCF: the largest number of
 /// consecutive exact copies of the motif, starting at any position. Writes a table to stdout or to the --output file,
-/// with a row for each motif in INFO/MOTIFS, then a row for each repeat unit found in the bases that no copy of those
-/// motifs covers. Given a nucleotide sequence instead of a VCF, prints the repeat whose strict run covers the most
-/// bases.
+/// with a row for each motif in INFO/MOTIFS, then a row for each other repeat unit found in the alleles whose length is
+/// near or a multiple of a motif's length. Given a nucleotide sequence instead of a VCF, prints the repeat whose strict
+/// run covers the most bases.
 #[derive(Parser)]
 #[command(name = "strict-lps", version)]
 struct CommandLineArguments {
@@ -99,6 +99,36 @@ fn read_raw_line_into(vcf_reader: &mut dyn BufRead, buffer: &mut Vec<u8>) -> io:
     Ok(Some((start, end)))
 }
 
+/// Returns a VCF line as text, or an error message if it isn't valid UTF-8.
+#[inline]
+fn decode_line_as_utf8<'a>(line_bytes: &'a [u8], line_number: usize, vcf_path_or_url: &str) -> Result<&'a str, String> {
+    std::str::from_utf8(line_bytes).map_err(|_| {
+        format!("could not read line {} of {}: stream did not contain valid UTF-8", line_number, vcf_path_or_url)
+    })
+}
+
+/// Classifies a line that comes after the `#CHROM` header line.
+///
+/// Args:
+///     line_bytes: the line, without its line ending
+///     line_number: the 1-based line number, for error messages
+///     vcf_path_or_url: the VCF's path or URL, for error messages
+///
+/// Returns:
+///     true for a record line (its UTF-8 is checked when it is parsed), false for an empty or `##` line to skip, or an
+///     error message for a skipped line that isn't valid UTF-8 or for a second `#CHROM` header line
+#[inline]
+fn is_record_line_after_header(line_bytes: &[u8], line_number: usize, vcf_path_or_url: &str) -> Result<bool, String> {
+    if line_bytes.is_empty() || line_bytes.starts_with(b"##") {
+        decode_line_as_utf8(line_bytes, line_number, vcf_path_or_url)?;
+        return Ok(false);
+    }
+    if line_bytes[0] == b'#' {
+        return Err(format!("line {}: a second #CHROM header line", line_number));
+    }
+    Ok(true)
+}
+
 /// A batch of raw VCF record lines stored contiguously in one byte buffer, avoiding per-line `String` allocations and
 /// moving UTF-8 validation onto worker threads.
 struct RawRecordBatch {
@@ -116,13 +146,6 @@ impl RawRecordBatch {
         self.bytes.clear();
         self.lines.clear();
     }
-}
-
-/// Outcome of the background writer thread in multi-threaded pipeline mode.
-enum WriterOutcome {
-    Ok,
-    BrokenPipe,
-    Error(String),
 }
 
 fn run(command_line_arguments: &CommandLineArguments) -> Result<(), String> {
@@ -241,9 +264,7 @@ fn read_and_write_header(
             return Err(format!("{} has no #CHROM header line", vcf_path_or_url));
         };
         line_number += 1;
-        let line = std::str::from_utf8(&line_buffer[start..end]).map_err(|_| {
-            format!("could not read line {} of {}: stream did not contain valid UTF-8", line_number, vcf_path_or_url)
-        })?;
+        let line = decode_line_as_utf8(&line_buffer[start..end], line_number, vcf_path_or_url)?;
         if line.is_empty() || line.starts_with("##") {
             continue;
         }
@@ -278,21 +299,10 @@ fn write_output_table_single_threaded(
         };
         line_number += 1;
         let line_bytes = &line_buffer[start..end];
-        if line_bytes.is_empty() || line_bytes.starts_with(b"##") {
-            if std::str::from_utf8(line_bytes).is_err() {
-                return Err(format!(
-                    "could not read line {} of {}: stream did not contain valid UTF-8",
-                    line_number, vcf_path_or_url
-                ));
-            }
+        if !is_record_line_after_header(line_bytes, line_number, vcf_path_or_url)? {
             continue;
         }
-        if line_bytes[0] == b'#' {
-            return Err(format!("line {}: a second #CHROM header line", line_number));
-        }
-        let line = std::str::from_utf8(line_bytes).map_err(|_| {
-            format!("could not read line {} of {}: stream did not contain valid UTF-8", line_number, vcf_path_or_url)
-        })?;
+        let line = decode_line_as_utf8(line_bytes, line_number, vcf_path_or_url)?;
         parse_and_compute_output_rows_into(
             line,
             number_of_samples,
@@ -335,12 +345,7 @@ fn compute_output_chunks_for_batch(
             .map_init(RecordProcessingScratch::default, |scratch, chunk| {
                 let mut output = Vec::new();
                 for &(line_number, start, end) in chunk {
-                    let line = std::str::from_utf8(&batch.bytes[start..end]).map_err(|_| {
-                        format!(
-                            "could not read line {} of {}: stream did not contain valid UTF-8",
-                            line_number, vcf_path_or_url
-                        )
-                    })?;
+                    let line = decode_line_as_utf8(&batch.bytes[start..end], line_number, vcf_path_or_url)?;
                     parse_and_compute_output_rows_into(
                         line,
                         number_of_samples,
@@ -407,21 +412,16 @@ fn write_output_table_pipelined(
                 return;
             };
             line_number += 1;
-            let line_bytes = &batch.bytes[start..end];
-            if line_bytes.is_empty() || line_bytes.starts_with(b"##") {
-                if std::str::from_utf8(line_bytes).is_err() {
-                    let _ = raw_batch_tx.send(Err(format!(
-                        "could not read line {} of {}: stream did not contain valid UTF-8",
-                        line_number, vcf_path_owned
-                    )));
+            match is_record_line_after_header(&batch.bytes[start..end], line_number, &vcf_path_owned) {
+                Ok(true) => {}
+                Ok(false) => {
+                    batch.bytes.truncate(start);
+                    continue;
+                }
+                Err(error_message) => {
+                    let _ = raw_batch_tx.send(Err(error_message));
                     return;
                 }
-                batch.bytes.truncate(start);
-                continue;
-            }
-            if line_bytes[0] == b'#' {
-                let _ = raw_batch_tx.send(Err(format!("line {}: a second #CHROM header line", line_number)));
-                return;
             }
             batch.lines.push((line_number, start, end));
             if batch.lines.len() >= MAXIMUM_NUMBER_OF_RECORDS_PER_BATCH
@@ -437,22 +437,13 @@ fn write_output_table_pipelined(
         }
     });
 
-    let writer_handle = std::thread::spawn(move || -> WriterOutcome {
+    let writer_handle = std::thread::spawn(move || -> Result<(), String> {
         while let Ok(output_chunks) = output_batch_rx.recv() {
             for chunk in output_chunks {
-                if let Err(error) = output_writer.write_all(&chunk) {
-                    if error.kind() == io::ErrorKind::BrokenPipe {
-                        return WriterOutcome::BrokenPipe;
-                    }
-                    return WriterOutcome::Error(format!("could not write the output: {}", error));
-                }
+                write_output(&mut output_writer, &chunk)?;
             }
         }
-        match output_writer.into_inner().map_err(|error| error.into_error()).and_then(OutputDestination::finish) {
-            Ok(()) => WriterOutcome::Ok,
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => WriterOutcome::BrokenPipe,
-            Err(error) => WriterOutcome::Error(format!("could not write the output: {}", error)),
-        }
+        finish_output(output_writer)
     });
 
     let mut pipeline_error: Option<String> = None;
@@ -480,7 +471,7 @@ fn write_output_table_pipelined(
         batch.clear();
         let _ = recycle_tx.try_send(batch);
         if !output_chunks.is_empty() && output_batch_tx.send(output_chunks).is_err() {
-            // Writer exited early (BrokenPipe or write error)
+            // Writer exited early after a write error (a broken pipe exits the process from the writer thread)
             break;
         }
     }
@@ -491,14 +482,10 @@ fn write_output_table_pipelined(
     drop(output_batch_tx);
 
     let _ = reader_handle.join();
-    let writer_outcome = writer_handle.join().unwrap_or_else(|_| WriterOutcome::Error("writer thread panicked".into()));
+    let writer_result = writer_handle.join().unwrap_or_else(|_| Err("writer thread panicked".into()));
 
     if let Some(error_message) = pipeline_error {
         return Err(error_message);
     }
-    match writer_outcome {
-        WriterOutcome::Ok => Ok(()),
-        WriterOutcome::BrokenPipe => std::process::exit(0),
-        WriterOutcome::Error(error_message) => Err(error_message),
-    }
+    writer_result
 }

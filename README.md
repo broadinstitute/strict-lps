@@ -16,7 +16,7 @@ strict-lps + TRGT + str-analysis scripts:
 sample. It defines the LPS as the maximum number of uninterrupted repeats of the motif, starting anywhere in the allele. Its output is a TSV table in the same format as
 [TRGT-LPS](https://github.com/PacificBiosciences/trgt-lps) 0.11.0, but unlike TRGT-LPS it never joins repeat runs across an interruption (see [below](#differences-from-trgt-lps-v0110)).
 
-Besides computing the LPS for each motif listed in the `INFO/MOTIFS` field of the input VCF, it also reports the LPS counts of novel motifs that span at least 3 repeats and at least 9bp of the allele sequence not covered by the listed motifs, restricted to lengths near the catalog motif lengths or integer multiples of them (see [below](#discovery-of-additional-novel-motifs)). This additional motif discovery can be disabled by specifying `--only-known-motifs`.
+Besides computing the LPS for each motif listed in the `INFO/MOTIFS` field of the input VCF, it also reports the LPS counts of novel motifs that span at least 3 repeats and at least 9bp anywhere in the allele, restricted to lengths near the catalog motif lengths or integer multiples of them (see [below](#discovery-of-additional-novel-motifs)). This additional motif discovery can be disabled by specifying `--only-known-motifs`.
 
 For easier testing, `strict-lps` also allows a literal DNA sequence to be specified on the command-line instead of a VCF path.
 
@@ -71,11 +71,11 @@ This more detailed example shows the rows produced by one input record from [`te
 trid           motif   S1     S2     S3     S4
 VC:1:300-357   CCCTT   4,10   2,2    10,.   .
 VC:1:300-357   ACGT    1,1    0,0    1,.    .
-VC:1:300-357   CCCT    3,0    0,0    0,.    .
+VC:1:300-357   TCCC    4,1    1,1    1,.    .
 VC:1:300-357   CCAGGG  1,0    3,3    0,.    .
 ```
 
-CCCTT and ACGT are the catalog motifs; CCCT and CCAGGG were discovered (within the allowed motif-length window of CCCTT/ACGT; a 12-base `A` homopolymer in S2's allele is ignored because 1bp is outside the allowed lengths). 
+CCCTT and ACGT are the catalog motifs; TCCC and CCAGGG were discovered (within the allowed motif-length window of CCCTT/ACGT; a 12-base `A` homopolymer in S2's allele is ignored because 1bp is outside the allowed lengths). 
 
 If the input is a literal DNA sequence, the output is a single line. For example:
 
@@ -101,24 +101,32 @@ positions 4, 9 and 14 form a run of 3.
 
 ### Discovery of additional novel motifs
 
-1. All bases covered by a repeat of a catalog motif are marked, including single occurrences of these motifs.
-2. A two-stage greedy search then looks for runs in the remaining unmarked bases. A run qualifies if it lies entirely in unmarked bases, includes at least 3 uninterrupted repeats of the motif, spans at least 9 bases, its motif isn't itself a repeat of a shorter unit (like AAAA or ATAT), and its motif length is allowed by the current stage:
-   - **Stage 1 (tolerance window around catalog motif lengths):** for each catalog motif of length $L$, motif lengths within $L \pm T(L)$ are allowed, where:
+For each motif length allowed at the locus, `strict-lps` finds every run of consecutive exact copies in each allele that can't be extended by another copy on either side, with no interruptions allowed, much like [colab-repeat-finder](https://github.com/broadinstitute/colab-repeat-finder)'s `perfect_repeat_finder.py`. It reports the motif of every run that:
 
-     | Catalog motif length $L$ | Allowed difference $T(L)$ |
-     | --- | --- |
-     | $\le 4$ bp | $0$ |
-     | $5\text{–}9$ bp | $1$ |
-     | $10\text{–}17$ bp | $2$ |
-     | $\ge 18$ bp | $\min(20, \max(3, \lfloor(L + 5) / 10\rfloor))$ |
+- includes at least 3 uninterrupted repeats of the motif and spans at least 9 bases,
+- has a motif that isn't itself a repeat of a shorter unit (like AAAA or ATAT),
+- has a motif that isn't a rotation of a catalog motif (so the catalog motif's own runs, such as AAG or AGA at an AAG locus, aren't reported again),
+- has an allowed motif length: for each catalog motif of length $L$, lengths within $L \pm T(L)$, where
 
-     The greedy search repeatedly takes the qualifying run that covers the most bases (ties go to the shorter motif, then to the leftmost run), marks it, and continues until no stage-1 run remains.
-   - **Stage 2 (exact multiples of catalog motif lengths $\ge 2$):** on the unmarked bases still remaining after stage 1, the same greedy search runs over exact integer multiples $2L, 3L, \dots$ of each catalog motif of length $L \ge 2$ (for example, a 3bp catalog motif allows 6bp, 9bp, … once 3bp runs are exhausted). 1bp homopolymer catalog motifs stay restricted to 1bp.
-3. Each motif is reported in the rotation in which it occurs in the sequence. Rotations are not considered interchangeable, so AT and TA could produce separate output rows.
+  | Catalog motif length $L$ | Allowed difference $T(L)$ |
+  | --- | --- |
+  | $\le 4$ bp | $0$ |
+  | $5\text{–}9$ bp | $1$ |
+  | $10\text{–}17$ bp | $2$ |
+  | $\ge 18$ bp | $\min(20, \max(3, \lfloor(L + 5) / 10\rfloor))$ |
 
-In literal sequence mode (`strict-lps <SEQUENCE>`), there are no catalog motifs, so all motif lengths up to one-third of the sequence length are searched.
+  and, when $L \ge 2$, the exact multiples $2L, 3L, \dots$ (for example, a 3bp catalog motif allows 3bp, 6bp, 9bp, …; a 1bp homopolymer catalog motif allows only 1bp).
 
-An output row is generated for each qualifying motif found in any of the allele sequences genotyped in at least one sample. The 3-copy and 9-base thresholds only apply to motif discovery, and not to the LPS values subsequently computed for individual samples, so a value can be 0, 1 or 2. 
+Runs may overlap each other and copies of the catalog motifs, and all of them are reported. For example:
+- with MOTIFS=AAG, the allele `(AAG)6(AAGAGG)10(AAG)3` yields `GAAGAG` with an LPS of 10 (the run starts at the G before the first AAGAGG);
+- with MOTIFS=CCCTT, the allele `(CCCTT)5(CCCCTT)6(CCCTT)3` yields `CCCTTC` with an LPS of 7;
+- with MOTIFS=GGT, the allele `(CAACAACAACCG)3` yields both `CAA` with an LPS of 3 and `CAACAACAACCG` with an LPS of 3.
+
+Each motif is reported in the rotation in which its run starts. Within a record, only the first rotation found of each motif gets a row, searching alleles in VCF order, so AT and TA never both get rows for the same locus.
+
+In literal sequence mode (`strict-lps <SEQUENCE>`), there are no catalog motifs, so all motif lengths up to one-third of the sequence length are searched, and the run covering the most bases is printed (ties go to the shorter motif, then to the leftmost run).
+
+An output row is generated for each qualifying motif found in any of the allele sequences genotyped in at least one sample. A discovered motif's value in an allele is its strict LPS, computed like a catalog motif's. The 3-copy and 9-base thresholds only apply to motif discovery, and not to the LPS values subsequently computed for individual samples, so a value can be 0, 1 or 2. 
 
 ## Performance
 
@@ -149,7 +157,7 @@ The code in
 cargo test
 ```
 
-Unit tests compare the strict count and the greedy search with brute-force versions; integration tests run the
+Unit tests compare the strict count, the repeat-unit discovery and the search for the longest repeat with brute-force versions; integration tests run the
 program on the VCFs in `tests/data`.
 
 ## License

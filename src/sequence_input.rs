@@ -20,10 +20,10 @@ pub fn parse_nucleotide_sequence(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Describes the repeat whose strict run covers the most bases in a sequence, searching the whole sequence with the
-/// same copy, span, primitivity and tie-breaking rules as the search for repeat units in VCF alleles (at least 3 copies
-/// covering at least 9 bases, a primitive unit; ties go to the shorter unit, then to the leftmost run). Unlike VCF mode,
-/// there are no catalog motif lengths to restrict the search, so every unit length up to a third of the sequence is
-/// searched.
+/// same copy, span and primitivity rules as the search for repeat units in VCF alleles (at least 3 copies covering at
+/// least 9 bases, a primitive unit). Unlike VCF mode, there are no catalog motif lengths to restrict the search, so
+/// every unit length up to a third of the sequence is searched, and only one run is reported: ties go to the shorter
+/// unit, then to the leftmost run.
 ///
 /// Args:
 ///     sequence: the uppercase sequence
@@ -31,7 +31,7 @@ pub fn parse_nucleotide_sequence(text: &str) -> Option<Vec<u8>> {
 /// Returns:
 ///     the unit, " x " and its number of copies (e.g. "CAG x 12"), or "no repeat found"
 pub fn describe_longest_repeat_in_sequence(sequence: &[u8]) -> String {
-    match find_repeat_run_covering_the_most_bases(sequence, &[(0, sequence.len())]) {
+    match find_repeat_run_covering_the_most_bases(sequence) {
         Some(run) => format!(
             "{} x {}",
             String::from_utf8_lossy(&sequence[run.start_position..run.start_position + run.unit_length]),
