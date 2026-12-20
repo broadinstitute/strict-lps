@@ -189,7 +189,7 @@ impl<'a> PreparedMotifSearcher<'a> {
     pub fn exact_full_repeat_copy_count(&self, sequence: &[u8]) -> Option<u32> {
         let m = self.motif.len();
         let len = sequence.len();
-        if m == 0 || len == 0 || len % m != 0 {
+        if m == 0 || len == 0 || !len.is_multiple_of(m) {
             return None;
         }
         if &sequence[..m] == self.motif && sequence[..len - m] == sequence[m..] {

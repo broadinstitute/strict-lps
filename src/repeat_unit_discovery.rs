@@ -111,7 +111,7 @@ fn smallest_repeating_unit_length(
 ) -> usize {
     fill_lengths_of_longest_prefix_that_is_also_a_suffix(unit, lengths_of_longest_prefix_that_is_also_a_suffix);
     let shortest_period = unit.len() - lengths_of_longest_prefix_that_is_also_a_suffix[unit.len() - 1];
-    if unit.len() % shortest_period == 0 {
+    if unit.len().is_multiple_of(shortest_period) {
         shortest_period
     } else {
         unit.len()
@@ -332,7 +332,7 @@ mod tests {
     fn is_primitive_unit_by_trying_every_shorter_unit(unit: &[u8]) -> bool {
         !unit.is_empty()
             && (1..unit.len())
-                .filter(|shorter_length| unit.len() % shorter_length == 0)
+                .filter(|&shorter_length| unit.len().is_multiple_of(shorter_length))
                 .all(|shorter_length| unit[..shorter_length].repeat(unit.len() / shorter_length) != unit)
     }
 
