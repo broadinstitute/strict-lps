@@ -25,6 +25,10 @@ const PREFETCH_CHUNK_CHANNEL_CAPACITY: usize = 512;
 /// The longest the download may wait for the next chunk of an object before it is reported as stalled.
 const MAXIMUM_WAIT_FOR_CLOUD_STORAGE_DATA: Duration = Duration::from_secs(60);
 
+/// The longest to wait for the response to the request for an object. It is longer than object_store's retries of the
+/// request last (3 minutes by default), so that they still end with the server's own error.
+const MAXIMUM_WAIT_FOR_CLOUD_STORAGE_RESPONSE: Duration = Duration::from_secs(5 * 60);
+
 /// Returns whether the text is a gs:// or s3:// URL.
 ///
 /// Args:
@@ -256,8 +260,18 @@ pub fn open_cloud_storage_object_for_reading(url: &str) -> Result<CloudStorageOb
         "s3:// credentials come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY or an AWS machine's role (not from \
          ~/.aws), and AWS_SKIP_SIGNATURE=true reads a public bucket without them"
     };
+    // With the request timeout turned off, a request whose response never comes would be waited on forever
     let get_result = runtime
-        .block_on(object_store.get(&object_path))
+        .block_on(async {
+            tokio::time::timeout(MAXIMUM_WAIT_FOR_CLOUD_STORAGE_RESPONSE, object_store.get(&object_path)).await
+        })
+        .map_err(|_| {
+            format!(
+                "could not read {}: no response within {} minutes",
+                url,
+                MAXIMUM_WAIT_FOR_CLOUD_STORAGE_RESPONSE.as_secs() / 60
+            )
+        })?
         .map_err(|error| format!("could not read {}: {}\n({})", url, error, where_credentials_come_from))?;
     Ok(CloudStorageObjectReader::new(runtime, get_result.into_stream(), MAXIMUM_WAIT_FOR_CLOUD_STORAGE_DATA))
 }
