@@ -114,7 +114,7 @@ For example, at a locus with MOTIFS=AAG, the allele `(AAG)6(AAGAGG)10(AAG)3` yie
 starts at the G before the first AAGAGG) with an LPS of 10.
 
 Each discovered motif gets one row per locus, and its value in each allele is its LPS, computed the same way as for a
-catalog motif. The 3-copy and 9 bp thresholds only decide which motifs get a row, so in a multi-sample VCF, a sample's value can be 0, 1 or 2.
+catalog motif. The 3-copy and 9 bp thresholds only decide which motifs get a row, so a sample's value can be 0, 1 or 2.
 
 ## Performance
 
